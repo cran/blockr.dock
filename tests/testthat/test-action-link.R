@@ -1,12 +1,11 @@
 test_that("add link action", {
 
-  al_action_1 <- add_link_action(reactive("b"))
-
   testServer(
     function(id, ...) {
       moduleServer(
         id,
-        al_action_1(
+        add_link_action(
+          trigger = reactive("b"),
           board = reactiveValues(
             board = new_board(
               c(
@@ -15,8 +14,7 @@ test_that("add link action", {
               )
             )
           ),
-          update = reactiveVal(list()),
-          domain = MockShinySession$new()
+          update = reactiveVal(list())
         )
       )
     },
@@ -26,58 +24,59 @@ test_that("add link action", {
     }
   )
 
-  al_action_2 <- add_link_action(reactive("a"))
+  r_board <- reactiveValues(
+    board = new_board(
+      c(
+        a = new_dataset_block("iris"),
+        b = new_head_block()
+      )
+    )
+  )
+  r_update <- reactiveVal(list())
 
   testServer(
     function(id, ...) {
       moduleServer(
         id,
-        al_action_2(
-          board = reactiveValues(
-            board = new_board(
-              c(
-                a = new_dataset_block("iris"),
-                b = new_head_block()
-              )
-            )
-          ),
-          update = reactiveVal(list()),
-          domain = MockShinySession$new()
+        add_link_action(
+          trigger = reactive("a"),
+          board = r_board,
+          update = r_update
         )
       )
     },
     {
       session$flushReact()
-      expect_length(update(), 0L)
+      expect_length(r_update(), 0L)
 
       session$setInputs(create_link = "a")
-      expect_length(update(), 0L)
+      expect_length(r_update(), 0L)
 
       session$setInputs(create_link = "b")
-      expect_length(update(), 0L)
+      expect_length(r_update(), 0L)
 
       session$setInputs(
         add_link_confirm = 1L,
         add_link_id = ""
       )
 
-      expect_length(update(), 0L)
+      expect_length(r_update(), 0L)
 
       session$setInputs(
-        add_link_confirm = 1L,
+        add_link_confirm = 2L,
         add_link_id = "test",
         add_link_input = "test"
       )
 
-      expect_length(update(), 0L)
+      expect_length(r_update(), 0L)
 
       session$setInputs(
-        add_link_confirm = 1L,
+        add_link_confirm = 3L,
         add_link_id = "test",
         add_link_input = "data"
       )
 
-      upd <- update()
+      upd <- r_update()
 
       expect_length(upd, 1L)
       expect_named(upd, "links")
@@ -94,31 +93,32 @@ test_that("add link action", {
 
 test_that("remove link action", {
 
-  rl_action <- remove_link_action(reactive("ab"))
+  r_board <- reactiveValues(
+    board = new_board(
+      c(
+        a = new_dataset_block("iris"),
+        b = new_head_block()
+      ),
+      links = links(id = "ab", from = "a", to = "b")
+    )
+  )
+  r_update <- reactiveVal(list())
 
   testServer(
     function(id, ...) {
       moduleServer(
         id,
-        rl_action(
-          board = reactiveValues(
-            board = new_board(
-              c(
-                a = new_dataset_block("iris"),
-                b = new_head_block()
-              ),
-              links = links(id = "ab", from = "a", to = "b")
-            )
-          ),
-          update = reactiveVal(list()),
-          domain = MockShinySession$new()
+        remove_link_action(
+          trigger = reactive("ab"),
+          board = r_board,
+          update = r_update
         )
       )
     },
     {
       session$flushReact()
 
-      upd <- update()
+      upd <- r_update()
 
       expect_length(upd, 1L)
       expect_named(upd, "links")

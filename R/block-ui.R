@@ -1,5 +1,6 @@
 #' @export
-block_ui.dock_board <- function(id, x, edit_ui, blocks = NULL, ...) {
+block_ui.dock_board <- function(id, x, edit_ui, blocks = NULL, ...,
+                                ctrl_ui = NULL) {
 
   stopifnot(is_string(id))
 
@@ -9,6 +10,8 @@ block_ui.dock_board <- function(id, x, edit_ui, blocks = NULL, ...) {
 
   stopifnot(is_blocks(blocks))
 
+  if (!is.null(ctrl_ui)) ctrl_ui <- plugin_ui(ctrl_ui)
+
   map(
     block_card,
     blocks,
@@ -16,12 +19,13 @@ block_ui.dock_board <- function(id, x, edit_ui, blocks = NULL, ...) {
     MoreArgs = list(
       plugin = edit_ui,
       board = x,
-      board_ns = NS(id)
+      board_ns = NS(id),
+      ctrl = ctrl_ui
     )
   )
 }
 
-block_card <- function(blk, blk_id, plugin, board, board_ns) {
+block_card <- function(blk, blk_id, plugin, board, board_ns, ctrl = NULL) {
 
   blk_srv_id <- board_ns(paste0("block_", blk_id))
 
@@ -33,6 +37,18 @@ block_card <- function(blk, blk_id, plugin, board, board_ns) {
     edit_ns <- NS(blk_srv_id, "edit_block")
   }
 
+  if (!is.null(ctrl) && has_external_ctrl(blk)) {
+    ctrl_tag <- ctrl(NS(blk_srv_id, "ctrl_block"), blk)
+    ctrl_meta <- list(
+      label = ctrl_btn_label(ctrl),
+      icon  = ctrl_btn_icon(ctrl),
+      class = ctrl_btn_class(ctrl)
+    )
+  } else {
+    ctrl_tag <- NULL
+    ctrl_meta <- NULL
+  }
+
   card_tag <- div(
     class = "card",
     width = "100%",
@@ -42,11 +58,18 @@ block_card <- function(blk, blk_id, plugin, board, board_ns) {
       blk,
       blk_id,
       expr_ui(blk_srv_id, blk),
-      block_ui(blk_srv_id, blk)
+      block_ui(blk_srv_id, blk),
+      ctrl_ui = ctrl_tag,
+      ctrl_meta = ctrl_meta
     )
   )
 
   tagAppendAttributes(card_tag, class = "border border-0 shadow-none")
+}
+
+has_external_ctrl <- function(x) {
+  ctrl <- attr(x, "external_ctrl")
+  isTRUE(ctrl) || (is.character(ctrl) && length(ctrl) > 0L)
 }
 
 show_hide_block_dep <- function() {
@@ -81,7 +104,8 @@ remove_block_ui.dock_board <- function(id, x, blocks, dock, ...,
 
 #' @export
 insert_block_ui.dock_board <- function(id, x, blocks, dock, ...,
-                                       edit_ui, session = get_session()) {
+                                       edit_ui, ctrl_ui = NULL,
+                                       session = get_session()) {
 
   stopifnot(is_blocks(blocks))
 
@@ -89,7 +113,7 @@ insert_block_ui.dock_board <- function(id, x, blocks, dock, ...,
     insertUI(
       paste0("#", id, "-blocks_offcanvas"),
       "beforeEnd",
-      block_ui(id, x, edit_ui, blocks[i], ...)[[1L]],
+      block_ui(id, x, edit_ui, blocks[i], ..., ctrl_ui = ctrl_ui)[[1L]],
       immediate = TRUE,
       session = session
     )
@@ -100,7 +124,8 @@ insert_block_ui.dock_board <- function(id, x, blocks, dock, ...,
   invisible(x)
 }
 
-show_block_panel <- function(block, add_panel = TRUE, proxy = dock_proxy()) {
+show_block_panel <- function(block, add_panel = TRUE,
+                             proxy = dock_proxy(), ...) {
 
   if (isTRUE(add_panel)) {
     add_block_panel(block, proxy = proxy)
@@ -110,14 +135,16 @@ show_block_panel <- function(block, add_panel = TRUE, proxy = dock_proxy()) {
     add_block_panel(block, position = add_panel, proxy = proxy)
   }
 
-  show_block_ui(block, proxy$session)
+  show_block_ui(block, proxy$session,
+                board_ns = proxy_board_ns(proxy), ...)
 
   invisible(NULL)
 }
 
-hide_block_panel <- function(id, rm_panel = TRUE, proxy = dock_proxy()) {
+hide_block_panel <- function(id, rm_panel = TRUE, proxy = dock_proxy(), ...) {
 
-  hide_block_ui(id, proxy$session)
+  hide_block_ui(id, proxy$session,
+                board_ns = proxy_board_ns(proxy), ...)
 
   if (isTRUE(rm_panel)) {
     remove_block_panel(id, proxy)
@@ -126,24 +153,23 @@ hide_block_panel <- function(id, rm_panel = TRUE, proxy = dock_proxy()) {
   invisible(NULL)
 }
 
-hide_block_ui <- function(id, session) {
+hide_block_ui <- function(id, session, board_ns = session$ns) {
 
-  ns <- session$ns
-
-  bid <- ns(as_block_handle_id(id))
-  oid <- paste0(ns("blocks_offcanvas"), " .offcanvas-body")
+  bid <- board_ns(as_block_handle_id(id))
+  oid <- paste0(board_ns("blocks_offcanvas"), " .offcanvas-body")
 
   log_debug("hiding block {bid} in {oid}")
 
   move_dom_element(paste0("#", bid), paste0("#", oid), session)
 }
 
-show_block_ui <- function(id, session) {
+show_block_ui <- function(id, session, board_ns = session$ns) {
 
-  ns <- session$ns
-
-  bid <- ns(as_block_handle_id(id))
-  pid <- paste(dock_id(ns), as_block_panel_id(id), sep = "-")
+  # board_ns: board-level namespace for DOM element IDs (handles, offcanvas).
+  # session$ns: dock-module namespace for dock panel IDs.
+  # These differ when called from a nested dock module (views).
+  bid <- board_ns(as_block_handle_id(id))
+  pid <- paste(dock_id(session$ns), as_block_panel_id(id), sep = "-")
 
   log_debug("showing block {bid} in panel {pid}")
 

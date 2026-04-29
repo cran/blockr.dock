@@ -1,5 +1,6 @@
 #' @export
-serialize_board.dock_board <- function(x, blocks, id = NULL, dock, ...,
+serialize_board.dock_board <- function(x, blocks, id = NULL, dock,
+                                       view_data = NULL, ...,
                                        session = get_session()) {
 
   state <- lapply(
@@ -19,6 +20,8 @@ serialize_board.dock_board <- function(x, blocks, id = NULL, dock, ...,
     session
   )
 
+  layout_data <- view_data()
+
   do.call(
     blockr_ser,
     c(
@@ -27,7 +30,7 @@ serialize_board.dock_board <- function(x, blocks, id = NULL, dock, ...,
         board_id = id,
         blocks = Map(c, state, visible = lapply(visibility, list)),
         options = opts,
-        layout = as_dock_layout(dock$layout()),
+        layout = layout_data,
         extensions = lapply(
           list(...),
           function(x) lapply(x[["state"]], reval_if)
@@ -39,7 +42,20 @@ serialize_board.dock_board <- function(x, blocks, id = NULL, dock, ...,
 
 #' @export
 blockr_ser.dock_layout <- function(x, data, ...) {
-  list(object = class(x), payload = unclass(coal(data, x)))
+  payload <- if (!missing(data)) coal(data, x) else x
+  list(object = class(x), payload = unclass(payload))
+}
+
+#' @export
+blockr_ser.dock_layouts <- function(x, data, ...) {
+  lys <- if (!missing(data) && is_dock_layouts(data)) data else x
+  list(
+    object = class(lys),
+    payload = list(
+      active = active_view(lys),
+      views = lapply(lys, blockr_ser)
+    )
+  )
 }
 
 #' @export
@@ -62,6 +78,15 @@ blockr_ser.dock_extensions <- function(x, data, ...) {
 #' @export
 blockr_deser.dock_layout <- function(x, data, ...) {
   as_dock_layout(data[["payload"]], ...)
+}
+
+#' @export
+blockr_deser.dock_layouts <- function(x, data, ...) {
+  payload <- data[["payload"]]
+  v_list <- lapply(payload[["views"]], blockr_deser)
+  res <- dock_layouts(v_list)
+  active_view(res) <- payload[["active"]]
+  res
 }
 
 #' @export
@@ -95,16 +120,22 @@ blockr_deser.dock_extensions <- function(x, data, ...) {
 }
 
 #' @export
-restore_board.dock_board <- function(x, new, result, ...,
+restore_board.dock_board <- function(x, new, result, ..., meta = NULL,
                                      session = get_session()) {
 
   des <- blockr_deser(new)
 
-  res <- as_dock_board(
-    des,
+  extra <- list(
     extensions = dock_extensions(x),
-    options = board_options(x)
+    options = board_options(x),
+    layout = des[["layout"]]
   )
 
-  result(res)
+  res <- do.call(as_dock_board, c(list(des), extra))
+
+  if (is.null(meta)) {
+    result(res)
+  } else {
+    result(list(board = res, meta = meta))
+  }
 }

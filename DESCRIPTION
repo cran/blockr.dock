@@ -1,6 +1,6 @@
 Package: blockr.dock
 Title: A Docking Layout Manager for 'blockr'
-Version: 0.1.0
+Version: 0.1.1
 Authors@R: 
     c(person(given = "Nicolas",
              family = "Bennett",
@@ -19,10 +19,10 @@ BugReports: https://github.com/BristolMyersSquibb/blockr.dock/issues
 License: GPL (>= 3)
 Encoding: UTF-8
 RoxygenNote: 7.3.3
-Imports: blockr.core (>= 0.1.1), bsicons, shiny, shinyjs, bslib, glue,
+Imports: blockr.core (>= 0.1.2), bsicons, shiny, shinyjs, bslib, glue,
         dockViewR (>= 0.2.1), htmltools, cli, shinyWidgets, jsonlite
 Suggests: testthat (>= 3.0.0), DT, colorspace, methods, withr,
-        shinytest2
+        shinytest2, knitr, rmarkdown
 Config/testthat/edition: 3
 Collate: 'action-class.R' 'action-block.R' 'action-link.R'
         'action-modal.R' 'action-stack.R' 'action-ui.R'
@@ -31,11 +31,12 @@ Collate: 'action-class.R' 'action-block.R' 'action-link.R'
         'ext-class.R' 'ext-edit.R' 'ext-ui.R' 'layout-class.R'
         'plugin-block.R' 'plugin-serdes.R' 'utils-dock.R' 'utils-id.R'
         'utils-misc.R' 'utils-pkg.R' 'utils-serdes.R' 'utils-serve.R'
-        'utils-ui.R'
+        'utils-ui.R' 'layouts-class.R' 'view-ui.R'
+VignetteBuilder: knitr
 NeedsCompilation: no
-Packaged: 2025-12-06 14:23:01 UTC; nbennett
+Packaged: 2026-04-29 12:37:55 UTC; dev
 Author: Nicolas Bennett [aut, cre],
   David Granjon [aut]
 Maintainer: Nicolas Bennett <nicolas@cynkra.com>
 Repository: CRAN
-Date/Publication: 2025-12-11 13:30:14 UTC
+Date/Publication: 2026-04-29 13:10:17 UTC
