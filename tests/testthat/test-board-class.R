@@ -30,7 +30,7 @@ test_that("dock board", {
   expect_setequal(board_link_ids(board1), c("ad", "cd", "bc", "de"))
   expect_setequal(board_stack_ids(board1), "bc")
 
-  expect_length(dock_layout(board1)$panels, 6L)
+  expect_length(layout_panel_ids(active_view_grid(board1)), 6L)
 
   empty <- clear_board(board1)
 
@@ -38,10 +38,49 @@ test_that("dock board", {
   expect_length(board_links(empty), 0L)
   expect_length(board_stacks(empty), 0L)
 
-  expect_length(dock_layout(empty)$panels, 1L)
+  expect_length(layout_panel_ids(active_view_grid(empty)), 1L)
 
   expect_identical(
     board_options(board1),
     board_options(empty)
   )
+})
+
+test_that("str_value.dock_board renders every section", {
+
+  board <- new_dock_board(
+    blocks = c(a = new_dataset_block("iris"), b = new_head_block()),
+    links = c(ab = new_link("a", "b", "data")),
+    stacks = list(
+      grp = new_dock_stack(c("a", "b"), name = "Group A", color = "#ff0000")
+    ),
+    views = list(one = "a", two = "b"),
+    active = "two",
+    extensions = new_edit_board_extension()
+  )
+
+  expect_snapshot(cat(str_value(board)))
+})
+
+test_that("str_value.dock_board renders empty sections", {
+
+  board <- new_dock_board(
+    blocks = c(a = new_dataset_block()),
+    views = list(main = "a")
+  )
+
+  expect_snapshot(cat(str_value(board)))
+})
+
+test_that("str() on a dock_board displays via the inherited str.board", {
+
+  board <- new_dock_board(
+    blocks = c(a = new_dataset_block()),
+    views = list(main = "a"),
+    extensions = new_edit_board_extension()
+  )
+
+  # No str.dock_board method exists: the inherited str.board re-dispatches
+  # str_value() to str_value.dock_board, so the dock sections still display.
+  expect_snapshot(str(board))
 })

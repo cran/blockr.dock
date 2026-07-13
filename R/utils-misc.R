@@ -70,7 +70,7 @@ next_color <- function(colors = character(), lum_var = TRUE) {
 }
 
 is_hex_color <- function(x) {
-  grepl("^#(?:[0-9a-fA-F]{3}){1,2}$", x)
+  is_string(x) && grepl("^#(?:[0-9a-fA-F]{3}){1,2}$", x)
 }
 
 create_block_with_name <- function(reg_id, blk_nms, ...) {
@@ -81,25 +81,6 @@ create_block_with_name <- function(reg_id, blk_nms, ...) {
   }
 
   create_block(reg_id, ..., block_name = name_fun(blk_nms))
-}
-
-new_stack_name <- function(board) {
-  existsing <- chr_ply(board_stacks(board), stack_name)
-  last(make.unique(c(existsing, default_stack_name()), sep = " "))
-}
-
-available_stack_blocks <- function(board) {
-
-  stacks <- board_stacks(board)
-  blocks <- board_blocks(board)
-
-  blk_ids <- names(blocks)
-
-  stacked_blocks <- unlst(
-    lapply(stacks, stack_blocks)
-  )
-
-  blk_ids[!(blk_ids %in% stacked_blocks)]
 }
 
 trace_env <- new.env()

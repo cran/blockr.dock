@@ -8,9 +8,13 @@ edit_block_ui <- function(id, blk, blk_id, expr_ui, block_ui,
     class = "card-body",
     div(
       class = "d-flex align-items-stretch gap-3",
-      span(
-        title = blk_info$description,
-        blk_icon_data_uri(blk_info$icon, blk_info$color, 46, "inline")
+      div(
+        class = "blockr-block-icon",
+        span(
+          title = blk_info$description,
+          blk_icon_data_uri(blk_info$icon, blk_info$color, mode = "inline")
+        ),
+        uiOutput(ns("status_indicator"), inline = TRUE)
       ),
       div(
         class = paste(
@@ -139,10 +143,6 @@ block_card_title <- function(block, id, info) {
 
 block_card_toggles <- function(blk, ns, ctrl_meta = NULL) {
 
-  if (is_dock_locked()) {
-    return(NULL)
-  }
-
   vals <- c("inputs", "outputs")
   icon_labels <- list(
     as.character(icon("sliders")),
@@ -176,6 +176,22 @@ block_card_toggles <- function(blk, ns, ctrl_meta = NULL) {
     "blockr-section-toggle",
     trimws(gsub("form-group|ms-auto", "", section_toggles$attribs$class))
   )
+
+  # Locked dock: render the widget hidden so `input$collapse_blk_sections`
+  # still seeds the accordion via the observer below and honors any saved
+  # `attr(blk, "visible")` on restore (#122). The tooltip wiring is skipped
+  # because nothing is hoverable.
+  #
+  # NOTE: this is a UI-only hide, not a real lock. `display: none` removes the
+  # widget from view but the checkbox group is still a live Shiny input — a
+  # client can flip it via `Shiny.setInputValue()` and the observer below will
+  # happily mutate accordion state. "Lock" here is a UX affordance, not a
+  # server-side trust boundary. The principled fix is to drop the hidden
+  # widget entirely and seed the accordion directly from `attr(blk, "visible")`
+  # on startup, so the observer can be gated on `!is_dock_locked()`. TODO(#TBD).
+  if (is_dock_locked()) {
+    return(div(style = "display: none;", section_toggles))
+  }
 
   tagList(
     section_toggles,
@@ -380,7 +396,11 @@ block_card_content <- function(ns, expr_ui, block_ui, ctrl_ui = NULL) {
   )$addAttrs(
     style = "padding: 0;"
   )$append(
-    tagList(block_ui, div(id = ns("outputs_issues_wrapper")))
+    tagList(
+      block_ui,
+      uiOutput(ns("status_note")),
+      block_issues_ui(ns)
+    )
   )$allTags()
 
   outputs_panel$attribs$style <- "border: none; border-radius: 0;"
@@ -450,6 +470,29 @@ edit_block_server <- function(callbacks = list()) {
       id,
       function(input, output, session) {
 
+        cur_name <- reactive(
+          {
+            blk <- board_blocks(board$board)[[block_id]]
+            if (is_block(blk)) block_name(blk) else NULL
+          }
+        )
+
+        observeEvent(
+          cur_name(),
+          {
+            if (identical(cur_name(), input$block_name_in)) {
+              return()
+            }
+
+            updateTextInput(
+              session,
+              "block_name_in",
+              "Block name",
+              cur_name()
+            )
+          }
+        )
+
         observeEvent(
           input$block_name_in,
           {
@@ -458,49 +501,19 @@ edit_block_server <- function(callbacks = list()) {
               block_id %in% board_block_ids(board$board)
             )
 
-            blk <- board_blocks(board$board)[[block_id]]
-            cur <- block_name(blk)
-
-            if (identical(cur, input$block_name_in)) {
+            if (identical(cur_name(), input$block_name_in)) {
               return()
             }
-
-            block_name(blk) <- input$block_name_in
 
             update(
               list(
                 blocks = list(
-                  mod = as_blocks(set_names(list(blk), block_id))
+                  mod = set_names(
+                    list(list(block_name = input$block_name_in)),
+                    block_id
+                  )
                 )
               )
-            )
-          }
-        )
-
-        observeEvent(
-          update(),
-          {
-            upd <- update()
-
-            continue <- "blocks" %in% names(upd) &&
-              "mod" %in% names(upd$blocks) &&
-              block_id %in% names(upd$blocks$mod)
-
-            if (!continue) {
-              return()
-            }
-
-            new <- block_name(upd$blocks$mod[[block_id]])
-
-            if (identical(new, input$block_name_in)) {
-              return()
-            }
-
-            updateTextInput(
-              session,
-              "block_name_in",
-              "Block name",
-              new
             )
           }
         )
@@ -512,6 +525,23 @@ edit_block_server <- function(callbacks = list()) {
           )
         )
 
+        blk_status <- reactive(reval_if(board$eval[[block_id]]))
+
+        conds <- reactive(
+          {
+            req(block_id %in% names(board$blocks))
+            block_cond_buckets(board$blocks[[block_id]]$server$conditions())
+          }
+        )
+
+        output$status_indicator <- renderUI(
+          block_status_indicator(blk_status(), sum(lengths(conds()$error)))
+        )
+
+        output$status_note <- renderUI(
+          block_status_note(blk_status())
+        )
+
         observeEvent(
           input$collapse_blk_sections,
           accordion_panel_set(
@@ -521,16 +551,8 @@ edit_block_server <- function(callbacks = list()) {
           )
         )
 
-        conds <- reactive(
-          {
-            req(block_id %in% names(board$blocks))
-            lapply(
-              set_names(nm = c("error", "warning", "message")),
-              function(cnd, cnds) coal(unlst(lst_xtr(cnds, cnd)), list()),
-              reactiveValuesToList(board$blocks[[block_id]]$server$cond)
-            )
-          }
-        )
+        output$issues_count <- renderText(cond_issue_label(conds()))
+        outputOptions(output, "issues_count", suspendWhenHidden = FALSE)
 
         update_blk_cond_observer(conds, session)
 
@@ -574,98 +596,114 @@ edit_block_server <- function(callbacks = list()) {
   }
 }
 
-update_blk_cond_observer <- function(conds, session = get_session()) {
+block_cond_buckets <- function(df) {
 
-  ns <- session$ns
+  df <- df[df$phase != "status", , drop = FALSE]
 
-  observeEvent(
-    conds(),
-    {
-      cnds <- conds()
-
-      statuses <- drop_nulls(
-        lapply(
-          c("warning", "message"),
-          function(status) {
-
-            cl <- switch(
-              status,
-              warning = "warning",
-              message = "light"
-            )
-
-            msgs <- NULL
-
-            if (length(cnds[[status]])) {
-              msgs <- tags$div(
-                class = sprintf("alert alert-%s", cl),
-                HTML(
-                  cli::ansi_html(
-                    paste(
-                      unlist(cnds[[status]]),
-                      collapse = "\n"
-                    )
-                  )
-                )
-              )
-            }
-
-            msgs
-          }
-        )
-      )
-
-      remove_ui(
-        paste0("#", ns("outputs_issues"))
-      )
-
-      if (length(statuses)) {
-        insert_ui(
-          selector = paste0("#", ns("outputs_issues_wrapper")),
-          ui = create_issues_ui(statuses, ns)
-        )
-      }
-
-      msgs <- NULL
-
-      remove_ui(
-        paste0("#", ns("errors_block"), " > div")
-      )
-
-      if (length(cnds[["error"]])) {
-        msgs <- tags$div(
-          class = "blockr-error",
-          bsicons::bs_icon("exclamation-circle", class = "blockr-error-icon"),
-          tags$span(
-            HTML(
-              cli::ansi_html(
-                paste(
-                  unlist(cnds[["error"]]),
-                  collapse = "<br>"
-                )
-              )
-            )
-          )
-        )
-
-        insert_ui(
-          paste0("#", ns("errors_block")),
-          ui = msgs
-        )
-      }
+  lapply(
+    set_names(nm = c("error", "warning", "message")),
+    function(sev) {
+      rows <- df[df$severity == sev, , drop = FALSE]
+      rows <- rows[!duplicated(rows$id), , drop = FALSE]
+      set_names(rows$message, rows$id)
     }
   )
 }
 
-create_issues_ui <- function(statuses, ns) {
+update_blk_cond_observer <- function(conds, session = get_session()) {
+
+  ns <- session$ns
+  rendered <- character()
+
+  observeEvent(
+    conds(),
+    {
+      specs <- cond_ui_specs(conds(), ns)
+      keep <- names(specs)
+
+      for (dom_id in setdiff(rendered, keep)) {
+        remove_ui(paste0("#", dom_id))
+      }
+
+      for (dom_id in setdiff(keep, rendered)) {
+        insert_ui(
+          selector = specs[[dom_id]]$selector,
+          ui = specs[[dom_id]]$ui
+        )
+      }
+
+      rendered <<- keep
+    }
+  )
+}
+
+cond_ui_specs <- function(cnds, ns) {
+
+  selectors <- c(
+    error = paste0("#", ns("errors_block")),
+    warning = paste0("#", ns("outputs_issues_warnings")),
+    message = paste0("#", ns("outputs_issues_messages"))
+  )
+
+  specs <- list()
+
+  for (severity in names(selectors)) {
+
+    msgs <- cnds[[severity]]
+    ids <- names(msgs)
+
+    for (i in seq_along(msgs)) {
+
+      dom_id <- ns(paste0("cond_", severity, "_", ids[[i]]))
+
+      specs[[dom_id]] <- list(
+        selector = selectors[[severity]],
+        ui = cond_alert(dom_id, msgs[[i]], severity)
+      )
+    }
+  }
+
+  specs
+}
+
+cond_alert <- function(dom_id, msg, severity) {
+
+  content <- HTML(cli::ansi_html(msg))
+
+  if (identical(severity, "error")) {
+    return(
+      tags$div(
+        id = dom_id,
+        class = "blockr-error",
+        bsicons::bs_icon("exclamation-circle", class = "blockr-error-icon"),
+        tags$span(content)
+      )
+    )
+  }
+
+  cl <- switch(severity, warning = "warning", message = "light")
+
+  tags$div(
+    id = dom_id,
+    class = sprintf("blockr-issue alert alert-%s", cl),
+    content
+  )
+}
+
+cond_issue_label <- function(cnds) {
+
+  n <- length(cnds$warning) + length(cnds$message)
+
+  paste(n, if (n == 1L) "issue" else "issues")
+}
+
+block_issues_ui <- function(ns) {
 
   collapse_id <- ns("outputs_issues_collapse")
-  n_issues <- length(statuses)
-  issue_text <- paste(n_issues, if (n_issues == 1) "issue" else "issues")
 
   div(
     id = ns("outputs_issues"),
-    class = "mt-3",
+    class = "mt-3 blockr-issues",
     tags$div(
       class = paste(
         "d-flex align-items-center justify-content-between",
@@ -675,16 +713,108 @@ create_issues_ui <- function(statuses, ns) {
       `data-bs-target` = paste0("#", collapse_id),
       `aria-expanded` = "false",
       `aria-controls` = collapse_id,
-      span(issue_text),
+      textOutput(ns("issues_count"), inline = TRUE),
       bsicons::bs_icon("chevron-down", class = "blockr-meta")
     ),
     collapse_container(
       id = collapse_id,
       div(
         class = "pt-2",
-        statuses
+        div(id = ns("outputs_issues_warnings")),
+        div(id = ns("outputs_issues_messages"))
       )
     )
+  )
+}
+
+block_status_style <- function(status) {
+
+  if (!is_string(status)) {
+    return(NULL)
+  }
+
+  spec <- switch(
+    status,
+    waiting = list(color = "#f59e0b", label = "Waiting for a data input"),
+    unset = list(color = "#eab308", label = "Set this block's inputs"),
+    failed = list(color = "#dc2626", label = "Evaluation failed")
+  )
+
+  if (is.null(spec)) {
+    return(NULL)
+  }
+
+  c(spec, list(size = 8L, ring = 2L, ring_color = "#ffffff"))
+}
+
+#' @param status A block eval status. `waiting`, `unset` and `failed` carry a
+#'   badge; `ready` carries none; `dormant` is indeterminate; any other value
+#'   yields no badge. `size` is the coloured dot's pixel diameter and `ring`
+#'   its white outline width, both shared so the dock card icon and the DAG
+#'   node badge render identically.
+#' @param error_count Number of error conditions the block has raised. A
+#'   positive count promotes the badge to `failed`, catching render-phase
+#'   errors that leave the eval status `ready`.
+#' @rdname meta
+#' @export
+block_status_badge <- function(status, error_count = 0L) {
+
+  if (error_count > 0L) {
+    status <- "failed"
+  }
+
+  # A dormant block has no computed status: return `NA` to signal "leave the
+  # badge as-is", so a persistent renderer (the DAG node) keeps its last-known
+  # badge rather than clearing it when the block drops out of the eval set.
+  if (isTRUE(status == "dormant")) {
+    return(NA)
+  }
+
+  block_status_style(status)
+}
+
+block_status_indicator <- function(status, error_count = 0L) {
+
+  spec <- block_status_badge(status, error_count)
+
+  if (!is.list(spec)) {
+    return(NULL)
+  }
+
+  tags$span(
+    class = "blockr-status-dot",
+    style = htmltools::css(
+      width = paste0(spec$size, "px"),
+      height = paste0(spec$size, "px"),
+      `background-color` = spec$color,
+      `box-shadow` = paste0("0 0 0 ", spec$ring, "px ", spec$ring_color)
+    ),
+    title = spec$label,
+    role = "img",
+    `aria-label` = spec$label
+  )
+}
+
+block_status_note <- function(status) {
+
+  if (!is_string(status)) {
+    return(NULL)
+  }
+
+  icon <- switch(
+    status,
+    waiting = "diagram-3",
+    unset = "sliders"
+  )
+
+  if (is.null(icon)) {
+    return(NULL)
+  }
+
+  div(
+    class = "blockr-status-note",
+    bsicons::bs_icon(icon, class = "blockr-status-note-icon"),
+    tags$span(block_status_style(status)$label)
   )
 }
 

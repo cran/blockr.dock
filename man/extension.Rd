@@ -8,6 +8,7 @@
 \alias{extension_server}
 \alias{extension_id}
 \alias{extension_name}
+\alias{extension_description}
 \alias{extension_ctor}
 \alias{new_dock_extensions}
 \alias{is_dock_extensions}
@@ -24,9 +25,11 @@ new_dock_extension(
   ui,
   name,
   class,
+  description = NULL,
   ctor = sys.parent(),
   pkg = NULL,
   options = new_board_options(),
+  external_ctrl = FALSE,
   ...
 )
 
@@ -34,13 +37,15 @@ is_dock_extension(x)
 
 validate_extension(x, ...)
 
-extension_ui(x, id, ...)
+extension_ui(x, key, id, ...)
 
-extension_server(x, ...)
+extension_server(x, key, ...)
 
 extension_id(x)
 
 extension_name(x)
+
+extension_description(x)
 
 extension_ctor(x)
 
@@ -61,7 +66,14 @@ as_dock_extensions(x, ...)
 extension_block_callback(x, ...)
 }
 \arguments{
-\item{server}{A function returning \code{\link[shiny:moduleServer]{shiny::moduleServer()}}}
+\item{server}{A function returning \code{\link[shiny:moduleServer]{shiny::moduleServer()}}. Beyond
+\code{id}, it is called with the board handles \code{board}, \code{update},
+\code{view_data} and \code{actions}, plus \code{extensions} -- an environment
+exposing every extension's server result keyed by ID (each carrying
+its \code{state}), so one extension can read another's state via
+\code{extensions[[id]]}. \code{view_data} is a reactive holding the live
+all-views layout (the committed board is \code{board}); it is \code{NULL}
+until every view has reported its layout once, so \code{req()} it.}
 
 \item{ui}{A function with a single argument (\code{ns}) returning a \code{shiny.tag}}
 
@@ -69,15 +81,24 @@ extension_block_callback(x, ...)
 
 \item{class}{Extension subclass}
 
+\item{description}{Optional free-text description of the extension, surfaced
+as consumer-neutral metadata (e.g. to the AI assistant)}
+
 \item{ctor}{Constructor function name}
 
 \item{pkg}{Package to look up \code{ctor}}
 
 \item{options}{Board options supplied by an extension}
 
+\item{external_ctrl}{Set up external control (experimental). \code{FALSE}
+(the default) opts out; \code{TRUE} exposes every constructor input as
+externally controllable; a character vector names a subset of them.}
+
 \item{...}{Further attributes}
 
 \item{x}{Extension object}
+
+\item{key}{Container-assigned extension id (list key)}
 
 \item{id}{Namespace ID}
 }
@@ -92,8 +113,8 @@ and a \code{dock_extensions} object using \code{validate_extensions()}, which re
 the input object invisibly and throw errors as side-effects. Several getter
 functions return extension attributes, including \code{extension_ui()} (a
 function), \code{extension_server()} (a function), \code{extension_id()} (a string),
-\code{extension_name()} (a string) and \code{extension_ctor()} (an object that
-inherits from \code{blockr_ctor}).
+\code{extension_name()} (a string), \code{extension_description()} (a string or
+\code{NULL}) and \code{extension_ctor()} (an object that inherits from \code{blockr_ctor}).
 }
 \description{
 Functionality of a \code{dock_board} can be extended by supplying one or more

@@ -24,20 +24,57 @@ block_panel_ids <- function(proxy = dock_proxy()) {
   )
 }
 
-remove_block_panel <- function(id, proxy = dock_proxy()) {
+# Maintain the authoritative server-side panel-membership set. Every panel add /
+# remove flows through add_*_panel() / remove_*_panel(), so updating here keeps
+# `live_panels` in lockstep with the live dock without waiting for the browser's
+# debounced state echo -- which is what lets reconcile tell a just-added panel
+# from a stale layout. `live_panels` is NULL for a dock with no tracker (a bare
+# test stub), in which case tracking is a no-op.
+track_panel_added <- function(live_panels, id) {
+
+  if (is.null(live_panels)) {
+    return(invisible())
+  }
+
+  pid <- as.character(id)
+  cur <- isolate(live_panels())
+
+  if (!pid %in% cur) {
+    live_panels(c(cur, pid))
+  }
+
+  invisible()
+}
+
+track_panel_removed <- function(live_panels, id) {
+
+  if (is.null(live_panels)) {
+    return(invisible())
+  }
+
+  live_panels(setdiff(isolate(live_panels()), as.character(id)))
+
+  invisible()
+}
+
+remove_block_panel <- function(id, dock) {
   pid <- as_block_panel_id(id)
 
   log_debug("removing block panel {pid}")
 
-  dockViewR::remove_panel(proxy, pid)
+  dockViewR::remove_panel(dock$proxy, pid)
+  track_panel_removed(dock$live_panels, pid)
 
   invisible(NULL)
 }
 
-add_block_panel <- function(block, ..., proxy = dock_proxy()) {
-  log_debug("adding block panel {as_block_panel_id(block)}")
+add_block_panel <- function(block, ..., dock) {
+  pid <- as_block_panel_id(block)
 
-  dockViewR::add_panel(proxy, panel = block_panel(block, ...))
+  log_debug("adding block panel {pid}")
+
+  dockViewR::add_panel(dock$proxy, panel = block_panel(block, ...))
+  track_panel_added(dock$live_panels, pid)
 
   invisible(NULL)
 }
@@ -61,22 +98,26 @@ block_panel <- function(block, ...) {
   dock_panel(id = pid, title = name, ...)
 }
 
-remove_ext_panel <- function(id, proxy = dock_proxy()) {
+remove_ext_panel <- function(id, dock) {
   pid <- as_ext_panel_id(id)
 
   log_debug("removing extension panel {pid}")
 
-  dockViewR::remove_panel(proxy, pid)
+  dockViewR::remove_panel(dock$proxy, pid)
+  track_panel_removed(dock$live_panels, pid)
 
   invisible(NULL)
 }
 
-add_ext_panel <- function(ext, ..., proxy = dock_proxy()) {
-  stopifnot(is_dock_extension(ext))
+add_ext_panel <- function(ext, ..., dock) {
+  stopifnot(is_dock_extensions(ext))
 
-  log_debug("adding extension panel {as_ext_panel_id(ext)}")
+  pid <- as_ext_panel_id(ext)
 
-  dockViewR::add_panel(proxy, panel = ext_panel(ext, ...))
+  log_debug("adding extension panel {pid}")
+
+  dockViewR::add_panel(dock$proxy, panel = ext_panel(ext, ...))
+  track_panel_added(dock$live_panels, pid)
 
   invisible(NULL)
 }
@@ -96,7 +137,7 @@ ext_panel <- function(ext, ...) {
 
   log_debug("creating extension panel {eid}")
 
-  dock_panel(id = eid, title = extension_name(ext), ...)
+  dock_panel(id = eid, title = extension_name(ext[[1L]]), ...)
 }
 
 ext_panel_ids <- function(proxy = dock_proxy()) {
@@ -107,17 +148,60 @@ ext_panel_ids <- function(proxy = dock_proxy()) {
   )
 }
 
-restore_dock <- function(layout, proxy = dock_proxy()) {
+restore_layout <- function(layout, proxy, blocks = list(),
+                           extensions = list()) {
   log_debug("restoring dockview layout")
-  dockViewR::restore_dock(proxy, unclass(layout))
+
+  payload <- as_dock_layout(as_dock_grid(layout), blocks, extensions)
+
+  # Coerce each panel's closability to match the *current* lock state.
+  # Without this, a board saved unlocked (panels have tabComponent = "manual")
+  # remains closable when restored in a locked app, and vice versa. The
+  # dock-level locked / disableDnd / add_tab config is already set from the
+  # current state at `set_dock_view_output()`; we just need the per-panel
+  # tabComponent to follow suit (#124).
+  payload <- lock_panels(payload, locked = is_dock_locked())
+
+  dockViewR::restore_dock(proxy, unclass(payload))
+  invisible(NULL)
+}
+
+# Rewrite every panel's `tabComponent` and `removeCallback` so closability
+# reflects the current lock state rather than what was persisted at save
+# time. Symmetric:
+#   * locked   = TRUE  -> tabComponent "custom" + removeCallback NULL
+#     (no close X is rendered; any saved callback is dropped).
+#   * locked   = FALSE -> tabComponent "manual" + the canonical default
+#     `removeCallback` (matches what `create_layout_panel()` would
+#     serialise for a freshly built panel). Without this, panels saved
+#     while locked have `removeCallback = NULL`; restoring them unlocked
+#     would render the close X but clicking it would throw a TypeError
+#     in `DefaultTab` because the callback is missing (#TBD).
+lock_panels <- function(layout, locked) {
+  if (isTRUE(locked)) {
+    tab_component <- "custom"
+    remove_callback <- NULL
+  } else {
+    tab_component <- "manual"
+    remove_callback <- list(
+      `__IS_FUNCTION__` = TRUE,
+      source = unclass(dockViewR::default_remove_tab_callback())
+    )
+  }
+  layout[["panels"]] <- lapply(layout[["panels"]], function(p) {
+    p[["tabComponent"]] <- tab_component
+    p[["params"]][["removeCallback"]] <- remove_callback
+    p
+  })
+  layout
 }
 
 dock_proxy <- function(session = get_session()) {
   dockViewR::dock_view_proxy(dock_id(), session = session)
 }
 
-proxy_board_ns <- function(proxy) {
-  proxy$board_ns %||% proxy$session$ns
+dock_board_ns <- function(dock) {
+  coal(dock$board_ns, dock$proxy$session$ns)
 }
 
 dock_panel <- function(...) {
@@ -173,20 +257,24 @@ dock_panel_groups <- function(session = get_session()) {
   )
 }
 
-#' Swap the contents of `dock_mgr$active_dock` to mirror a different dock.
+#' Swap the contents of the `active_dock` mirror to a different dock.
 #'
-#' Extensions hold a stable reference to `dock_mgr$active_dock` (a
-#' `reactiveValues`). When the user switches views, this function
-#' copies the new view's dock module result into it so extensions
-#' transparently see the new dock without needing to re-bind.
+#' `active_dock` is an internal `reactiveValues` mirror of whichever view is
+#' currently active. The board-level block insert / remove plugin places and
+#' removes panels through it, so it must always point at the active view. When
+#' the user switches views, this function copies the new view's dock module
+#' result into it so that handle follows the active dock without re-binding.
 #'
-#' @param rv The `reactiveValues` to update (`dock_mgr$active_dock`).
-#' @param dock A dock module result (list with `layout`, `proxy`, etc.).
+#' @param rv The `active_dock` `reactiveValues` to update.
+#' @param dock A dock module result (list with `proxy`, `board_ns`,
+#'   `live_panels`, `layout`, etc.).
 #'
 #' @noRd
 update_active_dock <- function(rv, dock) {
-  rv$layout <- dock$layout
   rv$proxy <- dock$proxy
+  rv$board_ns <- dock$board_ns
+  rv$live_panels <- dock$live_panels
+  rv$layout <- dock$layout
   rv$prev_active_group <- dock$prev_active_group
   rv$n_panels <- dock$n_panels
   rv$active_group_trail <- dock$active_group_trail

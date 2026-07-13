@@ -56,6 +56,7 @@
   --blockr-color-primary-hover: var(--blockr-blue-700);
   --blockr-color-primary-bg: var(--blockr-blue-50);
   --blockr-color-error: #dc2626;
+  --blockr-color-success: #16a34a;
 }
 
 /* ============================================
@@ -152,6 +153,10 @@
   margin-top: 3px;
 }
 
+.blockr-issues:not(:has(.blockr-issue)) {
+  display: none;
+}
+
 .blockr-issues-toggle {
   cursor: pointer;
   color: var(--blockr-color-text-meta);
@@ -171,6 +176,47 @@
 
 .blockr-issues-toggle[aria-expanded="true"] svg {
   transform: rotate(180deg);
+}
+
+/* Block eval status: on-icon status dot + empty-output placeholder.
+   The dot is layered onto the block icon's lower-right corner (iOS badge
+   style), matching blockr.dag's node badge placement. Its size and colour are
+   set inline from `block_status_style()` -- the source of truth both
+   front-ends share -- so only structure lives here. `size` is the coloured
+   dot's diameter; the 2px white ring is drawn *outside* it (box-shadow, not a
+   border) so the dot matches the DAG node badge, which rings its fill the same
+   way. The dot output must stay in flow when empty (never display:none) so it
+   is not suspended while hidden and left stuck ".recalculating", which would
+   trip the busy-pulse scope; an empty inline output takes no space on its
+   own. */
+.blockr-block-icon {
+  position: relative;
+  display: inline-flex;
+  flex-shrink: 0;
+}
+
+.blockr-status-dot {
+  position: absolute;
+  right: 0;
+  bottom: 0;
+  z-index: 1;
+  border-radius: 50%;
+}
+
+.blockr-status-note {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 16px;
+  color: var(--blockr-color-text-muted);
+  font-size: var(--blockr-font-size-base);
+}
+
+.blockr-status-note-icon {
+  flex-shrink: 0;
+  width: 16px;
+  height: 16px;
+  color: var(--blockr-color-text-subtle);
 }
 
 /* Shared header icon button — ghost style */
@@ -765,6 +811,29 @@ label:has(input[type="file"]) {
   color: var(--blockr-color-text-secondary);
 }
 
+/* Read-only / locked-mode indicator. Styled as a static status pill,
+   not a button -- no hover state, no pointer cursor. Sits between the
+   view nav and the settings gear in the navbar right slot. */
+.blockr-lock-indicator {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  height: 28px;
+  border-radius: 999px;
+  color: var(--blockr-color-text-secondary);
+  background-color: var(--blockr-color-bg-subtle);
+  border: 1px solid var(--blockr-color-border);
+  font-size: var(--blockr-font-size-sm);
+  font-weight: var(--blockr-font-weight-medium);
+  cursor: default;
+  user-select: none;
+}
+
+.blockr-lock-indicator-label {
+  white-space: nowrap;
+}
+
 /* ============================================
    View Navigation
    ============================================ */
@@ -943,4 +1012,164 @@ label:has(input[type="file"]) {
 .blockr-empty-dock-prompt p {
   margin: 0;
   font-size: var(--blockr-font-size-sm, 14px);
+}
+
+/* ============================================
+   Edit Board Extension
+   ============================================ */
+
+/* Padded container with consistent vertical rhythm so content does not hug
+   the panel borders, matching a block panel's internal gutter. */
+.blockr-ext-edit {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  padding: 16px;
+}
+
+/* A divider above every section after the first (and above the footer) so the
+   block / link / stack sections read as distinct groups, not one dense run. */
+.blockr-ext-edit > * + * {
+  border-top: 1px solid var(--bs-border-color, #dee2e6);
+  padding-top: 16px;
+}
+
+.blockr-ext-edit-section {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+}
+
+.blockr-ext-edit-title {
+  margin: 0;
+  font-size: 0.78rem;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: #6b7280;
+}
+
+/* The single, global apply button sits in its own footer, right-aligned. */
+.blockr-ext-edit-footer {
+  display: flex;
+  justify-content: flex-end;
+}
+
+/* Inputs and the buttons that act on them share a baseline-aligned row, so
+   action buttons no longer float above their inputs' labels. */
+.blockr-ext-edit-row {
+  display: flex;
+  align-items: flex-end;
+  gap: 8px;
+}
+
+/* Match the action buttons' height to the inputs they sit beside. */
+.blockr-ext-edit .btn {
+  min-height: 42px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+}
+
+/* The flex gaps are the single source of spacing within the extension. */
+.blockr-ext-edit .form-group {
+  margin-bottom: 0;
+}
+
+/* Keep the links and stacks tables within the panel: the input cells flex to
+   fit instead of overflowing at a fixed width and clipping a column. At panel
+   widths too narrow for the cells' min-width, the table scrolls horizontally
+   rather than clipping. */
+.blockr-ext-edit-links,
+.blockr-ext-edit-stacks {
+  overflow-x: auto;
+}
+
+.blockr-ext-edit table.dataTable {
+  width: 100% !important;
+  margin: 0 !important;
+}
+
+.blockr-ext-edit table.dataTable td,
+.blockr-ext-edit table.dataTable th {
+  padding: 8px 10px;
+}
+
+/* A small gap above the table (DataTables resets this margin with a
+   higher-specificity rule, so scope through .dataTables_wrapper to win). */
+.blockr-ext-edit .dataTables_wrapper .dataTables_paginate {
+  margin-top: 6px;
+}
+
+/* Space the page buttons; Bootstrap butts them together with collapsed
+   borders by default. */
+.blockr-ext-edit .dataTables_paginate .pagination {
+  gap: 4px;
+}
+
+.blockr-ext-edit .dataTables_paginate .pagination .page-link {
+  margin-left: 0;
+}
+
+/* Semantic action buttons must win over the .btn-default that Shiny's
+   actionButton() always carries; these scoped rules out-specify it so the
+   constructive and destructive actions are visually distinguishable. */
+.blockr-ext-edit .btn-primary {
+  background-color: var(--blockr-color-primary);
+  border-color: var(--blockr-color-primary);
+  color: #ffffff;
+}
+
+.blockr-ext-edit .btn-primary:hover,
+.blockr-ext-edit .btn-primary:focus {
+  background-color: var(--blockr-color-primary-hover);
+  border-color: var(--blockr-color-primary-hover);
+  color: #ffffff;
+}
+
+.blockr-ext-edit .btn-danger {
+  background-color: var(--blockr-color-error);
+  border-color: var(--blockr-color-error);
+  color: #ffffff;
+}
+
+.blockr-ext-edit .btn-danger:hover,
+.blockr-ext-edit .btn-danger:focus {
+  background-color: #b91c1c;
+  border-color: #b91c1c;
+  color: #ffffff;
+}
+
+.blockr-ext-edit .btn-success {
+  background-color: var(--blockr-color-success);
+  border-color: var(--blockr-color-success);
+  color: #ffffff;
+}
+
+.blockr-ext-edit .btn-success:hover,
+.blockr-ext-edit .btn-success:focus {
+  background-color: #15803d;
+  border-color: #15803d;
+  color: #ffffff;
+}
+
+/* ============================================
+   Busy pulse — scope to real computation
+   ============================================ */
+
+/* Shiny's page pulse (enabled in serve() via useBusyIndicators(pulse = TRUE))
+   shows whenever the session is busy, i.e. on any observer flush. A plain panel
+   switch round-trips to the server -- the on-screen visibility report and the
+   layout fold -- without recomputing any visible output, so the pulse would
+   fire for what is only layout bookkeeping. Gate it on a genuinely
+   recalculating output inside the visible view container: block evaluation
+   marks its output "recalculating" there, bookkeeping does not. Scoping to the
+   view container is deliberate -- an off-screen block parked in the (hidden)
+   offcanvas pool stays "recalculating" while it waits for evaluation, and that
+   pool sits outside the container, so a pending hidden block never forces the
+   pulse. Startup and real recompute still pulse; a bare panel switch does not. */
+html[data-shiny-busy-pulse].shiny-busy:not(:has(.blockr-view-container .recalculating))::after {
+  display: none;
 }

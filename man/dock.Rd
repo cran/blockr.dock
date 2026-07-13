@@ -4,11 +4,10 @@
 \alias{new_dock_board}
 \alias{is_dock_board}
 \alias{as_dock_board}
-\alias{dock_layout}
-\alias{dock_layout<-}
 \alias{dock_extensions}
 \alias{dock_extensions<-}
 \alias{dock_ext_ids}
+\alias{extension_ids}
 \alias{dock_board_options}
 \title{Dock board}
 \usage{
@@ -18,7 +17,9 @@ new_dock_board(
   stacks = list(),
   ...,
   extensions = new_dock_extensions(),
-  layout = dock_layouts(Page = default_view_grid(blocks, extensions)),
+  views = NULL,
+  grids = NULL,
+  active = NULL,
   options = dock_board_options(),
   ctor = NULL,
   pkg = NULL,
@@ -29,15 +30,13 @@ is_dock_board(x)
 
 as_dock_board(x, ...)
 
-dock_layout(x)
-
-dock_layout(x) <- value
-
 dock_extensions(x)
 
 dock_extensions(x) <- value
 
 dock_ext_ids(x)
+
+extension_ids(x, class = NULL)
 
 dock_board_options()
 }
@@ -50,16 +49,30 @@ dock_board_options()
 
 \item{...}{Further (metadata) attributes}
 
-\item{extensions}{Dock extensions}
+\item{extensions}{Dock extensions. Each is keyed by its list name, or by
+its class stripped of the \verb{_extension} suffix when unnamed (so
+\code{new_dag_extension()} becomes \code{dag}); that key names the extension's
+panel and is what \code{ext()} resolves against.}
 
-\item{layout}{A \code{dock_layouts()} object, a \code{dock_layout}, or a raw
-grid specification (list). All forms are normalised to \code{dock_layouts}.}
+\item{views}{Per-view membership: a named list keyed by view id (minted
+when absent), each value a \code{\link[=dock_view]{dock_view()}}, or member panels named with
+\code{blk()} / \code{ext()} references or bare ids (as a vector or list). \code{NULL}
+yields a single default view over the board's blocks and extensions.}
+
+\item{grids}{Per-view geometry: a named list keyed by view id whose values
+are \code{\link[=dock_grid]{dock_grid()}}s, or a \code{dock_grids}. Optional -- a view with no grid
+entry falls back to a default grid over its members.}
+
+\item{active}{Id of the initially active view (a key of \code{views}). Defaults
+to the first view. Which view is active is a property of the collection,
+not of an individual view.}
 
 \item{options}{Board-level user settings}
 
 \item{ctor, pkg}{Constructor information (used for serialization)}
 
-\item{class}{Board sub-class}
+\item{class}{Optional extension subclass; when supplied, only ids of
+extensions inheriting from it are returned.}
 
 \item{x}{Board object}
 
@@ -68,29 +81,28 @@ grid specification (list). All forms are normalised to \code{dock_layouts}.}
 \value{
 The constructor \code{new_dock_board()} returns a \code{board} object, as does
 the coercion function \code{as_dock_board()}. Inheritance can be checked using
-\code{is_dock_board()}, which returns a boolean. \code{board_views()} returns the
-board's \code{dock_layouts}; \code{dock_layout()} returns the active view's resolved
-\code{dock_layout} and \verb{dock_layout<-()} writes into the active view. The
-\code{dock_extensions()} and \verb{dock_extensions<-()} accessors return / set the
-board's \code{dock_extension} objects. A character vector of IDs is returned by
-\code{dock_ext_ids()} and \code{dock_board_options()} returns a \code{board_options}
-object.
+\code{is_dock_board()}, which returns a boolean. The \code{dock_extensions()} and
+\verb{dock_extensions<-()} accessors return / set the board's \code{dock_extension}
+objects. A character vector of IDs is returned by \code{dock_ext_ids()} and
+\code{dock_board_options()} returns a \code{board_options} object.
 }
 \description{
 Using the docking layout manager provided by dockViewR, a \code{dock_board}
 extends \code{\link[blockr.core:new_board]{blockr.core::new_board()}}. In addition to the attributes contained
-in a core board, this also includes dock extensions (as \code{extensions})
-and the panel arrangement (as \code{layout}). The \code{layout} is always stored
-internally as a \code{\link[=dock_layouts]{dock_layouts()}} object (multi-view); single-page boards
+in a core board, this also includes dock extensions (as \code{extensions}) and
+the per-view layout, stored as two independent slots -- view structure
+(\code{\link[=board_views]{board_views()}}) and grid geometry (\code{\link[=board_grids]{board_grids()}}). Single-page boards
 are a degenerate case with one auto-named "Page" view.
 }
 \details{
-Dispatch is type-driven: a \code{dock_layouts} is used as-is, a \code{dock_layout}
-is wrapped via \code{as_dock_layouts()}, and a plain list (raw grid spec) is
-resolved via \code{create_dock_layout()} and then wrapped.
+Multi-view boards pass \code{views} (and optionally \code{grids}); see
+\link[=dock_view]{dock_view()} and \link[=layout]{dock_grid()} for the input forms and
+\link[=dock_view]{board_views()} for how they combine. Bare block / extension
+ids are resolved against the board's blocks and extensions. With
+\code{views = NULL} the board gets a single default view.
 }
 \examples{
 brd <- new_dock_board(c(a = blockr.core::new_dataset_block()))
-str(dock_layout(brd), max.level = 2)
+view_members(board_views(brd)[[1L]])
 
 }

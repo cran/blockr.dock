@@ -48,6 +48,20 @@ validate_stack.dock_stack <- function(x) {
   x
 }
 
+#' @export
+update_stack.dock_stack <- function(x, delta) {
+
+  args <- list(
+    blocks = stack_blocks(x),
+    name = stack_name(x),
+    color = stack_color(x)
+  )
+
+  args[names(delta)] <- delta
+
+  do.call(new_dock_stack, args)
+}
+
 #' @rdname stack
 #' @export
 stack_color <- function(x) {
@@ -133,6 +147,11 @@ as_dock_stack.list <- function(x, ...) {
 format.dock_stack <- function(x, ...) {
   res <- NextMethod()
   c(res[c(1L, 2L)], paste0("Color: \"", stack_color(x), "\""), res[-c(1L, 2L)])
+}
+
+#' @export
+str_value.dock_stack <- function(x, ...) {
+  paste0(NextMethod(), " Color: \"", stack_color(x), "\"")
 }
 
 #' @export

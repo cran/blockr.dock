@@ -1,36 +1,50 @@
-test_that("add link action", {
-
-  testServer(
-    function(id, ...) {
-      moduleServer(
-        id,
-        add_link_action(
-          trigger = reactive("b"),
-          board = reactiveValues(
-            board = new_board(
-              c(
-                a = new_dataset_block("iris"),
-                b = new_head_block()
-              )
-            )
-          ),
-          update = reactiveVal(list())
-        )
-      )
-    },
-    {
-      session$flushReact()
-      expect_length(update(), 0L)
-    }
+# The link menu publishes its committed spec into the parent session's
+# namespace as `menu-commit` (list(source, target, link_id, block_input,
+# nonce)); the JS binding already composed `source` / `target` from the
+# clicked card's `data-direction` and the panel anchor, so the action
+# server never reshapes them. Drive that input directly to simulate a
+# user committing a link.
+commit_menu <- function(session, source, target, link_id,
+                        block_input = NULL, nonce = 1L) {
+  session$setInputs(
+    `menu-commit` = list(
+      source = source,
+      target = target,
+      link_id = link_id,
+      block_input = block_input,
+      nonce = nonce
+    )
   )
+}
 
+local_mocked_sidebar <- function(env = parent.frame()) {
+  testthat::local_mocked_bindings(
+    show_sidebar         = function(...) invisible(list(...)),
+    keep_or_hide_sidebar = function(...) invisible(list(...)),
+    hide_sidebar         = function(...) invisible(list(...)),
+    .env = env
+  )
+}
+
+expect_added_link <- function(upd, id, from, to, input) {
+  testthat::expect_length(upd, 1L)
+  testthat::expect_named(upd, "links")
+  testthat::expect_named(upd$links, "add")
+  testthat::expect_s3_class(upd$links$add, "links")
+  df <- as.data.frame(upd$links$add)
+  testthat::expect_identical(df$id, id)
+  testthat::expect_identical(df$from, from)
+  testthat::expect_identical(df$to, to)
+  testthat::expect_identical(df$input, input)
+}
+
+test_that("add link action: OUTGOING commit uses the default port", {
+  local_mocked_sidebar()
   r_board <- reactiveValues(
     board = new_board(
-      c(
-        a = new_dataset_block("iris"),
-        b = new_head_block()
-      )
-    )
+      c(a = new_dataset_block("iris"), b = new_head_block())
+    ),
+    board_id = "my_board"
   )
   r_update <- reactiveVal(list())
 
@@ -47,46 +61,170 @@ test_that("add link action", {
     },
     {
       session$flushReact()
-      expect_length(r_update(), 0L)
+      # Anchor `a` (data block) is the source; card `b` (head) is the
+      # target. Arity-1 target renders no port picker, so block_input
+      # arrives NULL and the action resolves the single free slot.
+      commit_menu(session, source = "a", target = "b", link_id = "ab")
 
-      session$setInputs(create_link = "a")
-      expect_length(r_update(), 0L)
+      expect_added_link(
+        r_update(), id = "ab", from = "a", to = "b", input = "data"
+      )
+    }
+  )
+})
 
-      session$setInputs(create_link = "b")
-      expect_length(r_update(), 0L)
+test_that("add link action: OUTGOING commit honours an explicit port", {
+  local_mocked_sidebar()
+  r_board <- reactiveValues(
+    board = new_board(
+      c(a = new_dataset_block("iris"), m = new_merge_block())
+    ),
+    board_id = "my_board"
+  )
+  r_update <- reactiveVal(list())
 
-      session$setInputs(
-        add_link_confirm = 1L,
-        add_link_id = ""
+  testServer(
+    function(id, ...) {
+      moduleServer(
+        id,
+        add_link_action(
+          trigger = reactive("a"),
+          board = r_board,
+          update = r_update
+        )
+      )
+    },
+    {
+      session$flushReact()
+      # Merge target has arity 2 (ports x / y); the user picks `y` in the
+      # per-card picker, which the spec carries through verbatim.
+      commit_menu(
+        session,
+        source = "a", target = "m", link_id = "am", block_input = "y"
       )
 
-      expect_length(r_update(), 0L)
-
-      session$setInputs(
-        add_link_confirm = 2L,
-        add_link_id = "test",
-        add_link_input = "test"
+      expect_added_link(
+        r_update(), id = "am", from = "a", to = "m", input = "y"
       )
+    }
+  )
+})
+
+test_that("add link action: INCOMING commit targets the anchor", {
+  local_mocked_sidebar()
+  # Anchor `h` (head) has a free input; the INCOMING section offers `a`
+  # as a source. The card click composes source = card, target = anchor.
+  r_board <- reactiveValues(
+    board = new_board(
+      c(a = new_dataset_block("iris"), h = new_head_block())
+    ),
+    board_id = "my_board"
+  )
+  r_update <- reactiveVal(list())
+
+  testServer(
+    function(id, ...) {
+      moduleServer(
+        id,
+        add_link_action(
+          trigger = reactive("h"),
+          board = r_board,
+          update = r_update
+        )
+      )
+    },
+    {
+      session$flushReact()
+      commit_menu(session, source = "a", target = "h", link_id = "ah")
+
+      expect_added_link(
+        r_update(), id = "ah", from = "a", to = "h", input = "data"
+      )
+    }
+  )
+})
+
+test_that("add link action: duplicate link id is rejected by the menu", {
+  # Validation now lives in the vendored link menu (which the dock mounts
+  # with the board reactive), so a duplicate link id is rejected upstream:
+  # the committed reactive never fires and no update is issued. The dock
+  # no longer runs its own validator.
+  local_mocked_sidebar()
+
+  r_board <- reactiveValues(
+    board = new_board(
+      c(a = new_dataset_block("iris"), b = new_head_block()),
+      links = links(id = "ab", from = "a", to = "b")
+    ),
+    board_id = "my_board"
+  )
+  r_update <- reactiveVal(list())
+
+  testServer(
+    function(id, ...) {
+      moduleServer(
+        id,
+        add_link_action(
+          trigger = reactive("a"),
+          board = r_board,
+          update = r_update
+        )
+      )
+    },
+    {
+      session$flushReact()
+      commit_menu(session, source = "a", target = "b", link_id = "ab")
 
       expect_length(r_update(), 0L)
+    }
+  )
+})
 
-      session$setInputs(
-        add_link_confirm = 3L,
-        add_link_id = "test",
-        add_link_input = "data"
+test_that("add link action: empty pool still opens the sidebar", {
+  # A lone data block: no other blocks to link to and no free inputs of
+  # its own, so both pools are empty. The menu owns its empty-state now,
+  # so the action opens the sidebar (no pre-flight notify / skip).
+  show_calls <- list()
+  notify_calls <- list()
+
+  local_mocked_bindings(
+    show_sidebar = function(id, ...) {
+      show_calls[[length(show_calls) + 1L]] <<- id
+      invisible(NULL)
+    },
+    hide_sidebar = function(...) invisible(NULL),
+    keep_or_hide_sidebar = function(...) invisible(NULL)
+  )
+  local_mocked_bindings(
+    notify = function(message, ...) {
+      notify_calls[[length(notify_calls) + 1L]] <<- message
+      invisible(NULL)
+    }
+  )
+
+  r_board <- reactiveValues(
+    board = new_board(c(a = new_dataset_block("iris"))),
+    board_id = "my_board"
+  )
+  r_update <- reactiveVal(list())
+
+  testServer(
+    function(id, ...) {
+      moduleServer(
+        id,
+        add_link_action(
+          trigger = reactive("a"),
+          board = r_board,
+          update = r_update
+        )
       )
-
-      upd <- r_update()
-
-      expect_length(upd, 1L)
-      expect_named(upd, "links")
-
-      expect_length(upd$links, 1L)
-      expect_named(upd$links, "add")
-
-      expect_length(upd$links$add, 1L)
-      expect_named(upd$links$add, "test")
-      expect_s3_class(upd$links$add, "links")
+    },
+    {
+      session$flushReact()
+      expect_length(show_calls, 1L)
+      expect_identical(show_calls[[1L]], "my_board-actions_sidebar")
+      expect_length(notify_calls, 0L)
+      expect_length(r_update(), 0L)
     }
   )
 })

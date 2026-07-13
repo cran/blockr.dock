@@ -9,34 +9,28 @@ knitr::opts_chunk$set(
 # library(blockr.core)
 # library(blockr.dock)
 
-## ----coercion-flow, eval=TRUE, echo=FALSE-------------------------------------
-blockr.core::include_mermaid("coercion-flow")
-
-## -----------------------------------------------------------------------------
-# new_dock_board()
-
 ## -----------------------------------------------------------------------------
 # new_dock_board(
 #   blocks = c(a = new_dataset_block()),
-#   layout = list("a")
+#   grids = list(Page = dock_grid("a"))
 # )
 
 ## -----------------------------------------------------------------------------
 # new_dock_board(
 #   blocks = c(a = new_dataset_block(), b = new_head_block()),
-#   layout = list("a", "b")
+#   grids = list(Page = dock_grid("a", "b"))
 # )
 
 ## -----------------------------------------------------------------------------
 # new_dock_board(
 #   blocks = c(a = new_dataset_block(), b = new_head_block()),
-#   layout = list(list("a", "b"))
+#   grids = list(Page = dock_grid(list("a", "b")))
 # )
 
 ## -----------------------------------------------------------------------------
 # new_dock_board(
 #   blocks = c(a = new_dataset_block(), b = new_head_block()),
-#   layout = list(c("a", "b"))
+#   grids = list(Page = dock_grid(c("a", "b")))
 # )
 
 ## -----------------------------------------------------------------------------
@@ -46,7 +40,7 @@ blockr.core::include_mermaid("coercion-flow")
 #     b = new_head_block(),
 #     c = new_head_block()
 #   ),
-#   layout = list("a", list("b", "c"))
+#   grids = list(Page = dock_grid("a", list("b", "c")))
 # )
 
 ## -----------------------------------------------------------------------------
@@ -57,7 +51,7 @@ blockr.core::include_mermaid("coercion-flow")
 #     c = new_head_block(),
 #     d = new_head_block()
 #   ),
-#   layout = list(list("a", "b"), list("c", "d"))
+#   grids = list(Page = dock_grid(list("a", "b"), list("c", "d")))
 # )
 
 ## -----------------------------------------------------------------------------
@@ -67,23 +61,15 @@ blockr.core::include_mermaid("coercion-flow")
 #     b = new_head_block(),
 #     c = new_head_block()
 #   ),
-#   layout = list(list("a", list("b", "c")))
+#   grids = list(Page = dock_grid(list("a", list("b", "c"))))
 # )
 
 ## -----------------------------------------------------------------------------
 # new_dock_board(
 #   blocks = c(a = new_dataset_block(), b = new_head_block()),
 #   extensions = new_edit_board_extension(),
-#   layout = list("edit_board_extension", c("a", "b"))
-# )
-
-## -----------------------------------------------------------------------------
-# new_dock_board(
-#   blocks = c(a = new_dataset_block(), b = new_head_block()),
-#   extensions = new_edit_board_extension(),
-#   layout = dock_layouts(
-#     Analysis = list("a", "b"),
-#     Editor = list("edit_board_extension")
+#   grids = list(
+#     Page = dock_grid("edit_board", c("a", "b"))
 #   )
 # )
 
@@ -91,25 +77,41 @@ blockr.core::include_mermaid("coercion-flow")
 # new_dock_board(
 #   blocks = c(a = new_dataset_block(), b = new_head_block()),
 #   extensions = new_edit_board_extension(),
-#   layout = dock_layouts(
-#     Analysis = list("a", "b"),
-#     Editor = dock_view("edit_board_extension", active = TRUE)
+#   grids = list(
+#     Analysis = dock_grid("a", "b"),
+#     Editor = dock_grid("edit_board")
 #   )
 # )
 
 ## -----------------------------------------------------------------------------
-# overview <- list("a")
-# attr(overview, "active") <- TRUE
-# 
-# dock_layouts(
-#   Analysis = list("a", "b"),
-#   Overview = overview
+# new_dock_board(
+#   blocks = c(a = new_dataset_block(), b = new_head_block()),
+#   views = list(
+#     main = dock_view(c("a", "b"), name = "Analysis")
+#   ),
+#   grids = list(
+#     main = dock_grid("a", "b")
+#   )
 # )
 
 ## -----------------------------------------------------------------------------
-# dock_layouts(
-#   Analysis = list("a", "b"),
-#   Empty = list()
+# new_dock_board(
+#   blocks = c(a = new_dataset_block(), b = new_head_block()),
+#   extensions = new_edit_board_extension(),
+#   grids = list(
+#     Analysis = dock_grid("a", "b"),
+#     Editor = dock_grid("edit_board")
+#   ),
+#   active = "Editor"
+# )
+
+## -----------------------------------------------------------------------------
+# new_dock_board(
+#   blocks = c(a = new_dataset_block(), b = new_head_block()),
+#   views = list(
+#     Analysis = c("a", "b"),
+#     Empty = character()
+#   )
 # )
 
 ## -----------------------------------------------------------------------------
@@ -128,10 +130,65 @@ blockr.core::include_mermaid("coercion-flow")
 #     new_link("cleaned", "plot1", "data"),
 #     new_link("cleaned", "plot2", "data")
 #   ),
-#   layout = dock_layouts(
-#     Data = list("edit_board_extension", c("raw", "cleaned")),
-#     Analysis = list(list("summary", "plot1"), "plot2"),
-#     Charts = dock_view(c("plot1", "plot2"), active = TRUE)
+#   grids = list(
+#     Data = dock_grid(
+#       "edit_board",
+#       panels("raw", "cleaned", active = "cleaned"),
+#       sizes = c(0.25, 0.75)
+#     ),
+#     Analysis = dock_grid(
+#       group("summary", "plot1", sizes = c(0.4, 0.6)),
+#       "plot2",
+#       sizes = c(0.55, 0.45)
+#     ),
+#     Charts = dock_grid(panels("plot1", "plot2"))
+#   ),
+#   active = "Charts"
+# )
+
+## -----------------------------------------------------------------------------
+# new_dock_board(
+#   blocks = c(a = new_dataset_block(), b = new_head_block()),
+#   grids = list(
+#     Main = dock_grid("a", "b", sizes = c(0.3, 0.7))
+#   )
+# )
+
+## -----------------------------------------------------------------------------
+# new_dock_board(
+#   blocks = c(a = new_dataset_block(), b = new_head_block()),
+#   grids = list(
+#     Main = dock_grid("a", "b",
+#                      orientation = "vertical",
+#                      sizes = c(0.25, 0.75))
+#   )
+# )
+
+## -----------------------------------------------------------------------------
+# new_dock_board(
+#   blocks = c(
+#     a = new_dataset_block(),
+#     b = new_head_block(),
+#     c = new_head_block()
+#   ),
+#   grids = list(
+#     Main = dock_grid(panels("a", "b", "c", active = "b"))
+#   )
+# )
+
+## -----------------------------------------------------------------------------
+# new_dock_board(
+#   blocks = c(
+#     a = new_dataset_block(),
+#     b = new_head_block(),
+#     c = new_head_block()
+#   ),
+#   grids = list(
+#     Main = dock_grid(
+#       "a",
+#       group("b", "c", sizes = c(0.6, 0.4)),
+#       sizes = c(0.3, 0.7)
+#     )
 #   )
 # )
 

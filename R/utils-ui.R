@@ -46,24 +46,46 @@ move_dom_element <- function(from, to, session = get_session()) {
 
 determine_active_views <- function(layout) {
 
-  xtr_leaf_id <- function(x) {
-
-    if (x$type == "leaf") {
-      return(set_names(coal(x$data$activeView, ""), x$data$id))
-    }
-
-    lapply(x$data, xtr_leaf_id)
+  if (is.null(layout)) {
+    return(character())
   }
 
-  rapply(
-    xtr_leaf_id(layout[["grid"]][["root"]]),
-    identity,
-    "character"
-  )
+  # The dockView tree, keyed by group id: a compact `dock_grid` is expanded
+  # (assigning ids), while a raw dockView `_state` echo already carries its
+  # tree at `$grid`. A group's active view is its open tab.
+  tree <- if (is_dock_grid(layout)) grid_to_tree(layout) else layout[["grid"]]
+
+  root <- tree[["root"]]
+
+  if (is.null(root)) {
+    return(character())
+  }
+
+  xtr_leaf <- function(x) {
+
+    if (identical(x[["type"]], "leaf")) {
+      return(
+        set_names(coal(x[["data"]][["activeView"]], "", fail_all = FALSE),
+                  x[["data"]][["id"]])
+      )
+    }
+
+    lapply(x[["data"]], xtr_leaf)
+  }
+
+  rapply(xtr_leaf(root), identity, "character")
+}
+
+visible_block_ids <- function(layout) {
+
+  front_panels <- as.character(determine_active_views(layout))
+  block_panels <- front_panels[maybe_block_panel_id(front_panels)]
+
+  as_obj_id(new_block_panel_id(block_panels))
 }
 
 visible_exts <- function() {
-  blockr_option("visible_extensions", "dag_extension")
+  blockr_option("visible_extensions", "dag")
 }
 
 determine_panel_pos <- function(dock) {
@@ -89,67 +111,13 @@ determine_panel_pos <- function(dock) {
   list(referenceGroup = grp, direction = "within")
 }
 
-#' UI utilities
-#'
-#' Exported utilities for manipulating dock panels (i.e. displaying panels).
-#'
-#' @param id Object ID
-#' @param board Board object
-#' @param dock Object available as `dock` in extensions
-#' @param type Either "block" or "extensions", depending on what kind of panel
-#'   should be shown
-#'
-#' @return `NULL`, invisibly
-#'
-#' @rdname panel
-#' @export
-show_panel <- function(id, board, dock, type = c("block", "extension")) {
-
-  stopifnot(is_string(id))
-
-  type <- match.arg(type)
-  proxy <- dock$proxy
-
-  if (identical(type, "block")) {
-    stopifnot(id %in% board_block_ids(board))
-  } else {
-    stopifnot(id %in% dock_ext_ids(board))
-  }
-
-  panels <- dock_panel_ids(proxy)
-
-  if (identical(type, "block")) {
-    panels <- panels[lgl_ply(panels, is_block_panel_id)]
-  } else {
-    panels <- panels[lgl_ply(panels, is_ext_panel_id)]
-  }
-
-  panels <- as_obj_id(panels)
-
-  if (id %in% panels) {
-    if (identical(type, "block")) {
-      select_block_panel(id, proxy)
-    } else {
-      select_ext_panel(id, proxy)
-    }
-
-    return(invisible())
-  }
-
-  pos <- determine_panel_pos(dock)
-
-  if (identical(type, "block")) {
-    blocks <- board_blocks(board)
-    add_block_panel(blocks[id], position = pos, proxy = proxy)
-    show_block_ui(id, proxy$session, board_ns = proxy_board_ns(proxy))
-  } else {
-    exts <- dock_extensions(board)
-
-    add_ext_panel(exts[[id]], position = pos, proxy = proxy)
-    show_ext_ui(id, proxy$session, board_ns = proxy_board_ns(proxy))
-  }
-
-  invisible()
+# The front (active) panel of a dockview group. The add-panel modal resolves the
+# `referenceGroup` the user clicked `+` on to a member panel here, because the
+# grammar addresses a group through a member panel (`near`), not a group id.
+# NULL when the group is absent from the settled layout.
+group_front_panel <- function(dock, group_id) {
+  fronts <- determine_active_views(dock$layout())
+  if (group_id %in% names(fronts)) fronts[[group_id]] else NULL
 }
 
 #' @noRd

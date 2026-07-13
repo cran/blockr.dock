@@ -1,203 +1,362 @@
-test_that("dock_layouts constructor", {
-  ly <- dock_layouts(
-    Analysis = list("a", "b"),
-    Overview = list("c")
-  )
+test_that("multi-view boards via new_dock_board", {
 
-  expect_s3_class(ly, "dock_layouts")
-  expect_true(is_dock_layouts(ly))
-  expect_length(ly, 2L)
-  expect_named(ly, c("Analysis", "Overview"))
-  expect_identical(active_view(ly), "Analysis")
-})
-
-test_that("dock_view marks a view active via attribute", {
-  v <- dock_view("a", "b", active = TRUE)
-  expect_true(is.list(v))
-  expect_identical(unlist(v), c("a", "b"))
-  expect_true(isTRUE(attr(v, "active")))
-
-  expect_null(attr(dock_view("a"), "active"))
-  expect_null(attr(dock_view("a", active = FALSE), "active"))
-})
-
-test_that("dock_layouts uses per-view active attribute", {
-  ly <- dock_layouts(
-    A = list("x"),
-    B = dock_view("y", active = TRUE)
-  )
-
-  expect_identical(active_view(ly), "B")
-})
-
-test_that("dock_layouts auto-defaults first view active", {
-  ly <- dock_layouts(A = list("x"), B = list("y"))
-  expect_identical(active_view(ly), "A")
-})
-
-test_that("validate_dock_layouts rejects multiple active views", {
-  expect_error(
-    dock_layouts(
-      A = dock_view("x", active = TRUE),
-      B = dock_view("y", active = TRUE)
+  brd <- new_dock_board(
+    blocks = c(
+      a = new_dataset_block(),
+      b = new_head_block(),
+      c = new_head_block()
     ),
-    class = "dock_layouts_multiple_active"
+    views = list(
+      view_a = dock_view(c("a", "b"), name = "Analysis"),
+      view_b = dock_view("c", name = "Overview")
+    )
   )
+
+  views <- board_views(brd)
+
+  expect_s3_class(views, "dock_views")
+  expect_true(is_dock_views(views))
+  expect_length(views, 2L)
+  # the list key is the (container's) id; the name lives on the object
+  expect_identical(names(views), c("view_a", "view_b"))
+  expect_identical(unname(view_names(views)), c("Analysis", "Overview"))
+  expect_identical(active_name(views), "Analysis")
 })
 
-test_that("dock_layouts default to one empty page", {
-  ly <- dock_layouts()
-  expect_length(ly, 1L)
-  expect_named(ly, "Page")
+test_that("multi-view addresses a keyed extension by its list key", {
+
+  brd <- new_dock_board(
+    blocks = c(a = new_dataset_block(), b = new_head_block()),
+    extensions = list(edit = new_edit_board_extension()),
+    views = list(
+      Edit = c("edit", "a"),
+      Data = "b"
+    )
+  )
+
+  views <- board_views(brd)
+
+  expect_setequal(
+    view_members(views[["Edit"]]),
+    c("block_panel-a", "ext_panel-edit")
+  )
+  expect_setequal(view_members(views[["Data"]]), "block_panel-b")
 })
 
-test_that("dock_layouts from single list argument", {
-  ly <- dock_layouts(list(
-    Tab1 = list("a"),
-    Tab2 = list("b", "c")
-  ))
+test_that("new_dock_board(active=) selects the active view by id", {
 
-  expect_s3_class(ly, "dock_layouts")
-  expect_named(ly, c("Tab1", "Tab2"))
+  brd <- new_dock_board(
+    blocks = c(x = new_dataset_block(), y = new_head_block()),
+    views = list(A = "x", B = "y"),
+    active = "B"
+  )
+
+  expect_identical(active_name(brd), "B")
 })
 
-test_that("active_view get/set", {
-  ly <- dock_layouts(A = list("x"), B = list("y"))
+test_that("auto-defaults first view active when none chosen", {
 
-  expect_identical(active_view(ly), "A")
+  brd <- new_dock_board(
+    blocks = c(x = new_dataset_block(), y = new_head_block()),
+    views = list(A = "x", B = "y")
+  )
 
-  active_view(ly) <- "B"
-  expect_identical(active_view(ly), "B")
+  expect_identical(active_name(brd), "A")
+})
+
+test_that("new_dock_board rejects an unknown active id", {
 
   expect_error(
-    { active_view(ly) <- "Z" },
+    new_dock_board(
+      blocks = c(x = new_dataset_block(), y = new_head_block()),
+      views = list(A = "x", B = "y"),
+      active = "nope"
+    ),
     class = "dock_view_not_found"
   )
 })
 
-test_that("validate_dock_layouts rejects invalid input", {
-  expect_error(
-    validate_dock_layouts(list()),
-    class = "dock_layouts_structure_invalid"
+test_that("empty views arg yields a single auto-generated view", {
+
+  brd <- new_dock_board()
+  views <- board_views(brd)
+
+  expect_length(views, 1L)
+  expect_true(nzchar(names(views)))
+  expect_identical(active_view(views), names(views))
+})
+
+test_that("a bare list of views yields one view per entry", {
+
+  brd <- new_dock_board(
+    blocks = c(a = new_dataset_block(), b = new_head_block()),
+    views = list("a", "b")
   )
 
-  expect_error(
-    dock_layouts(list("a", "b")),
-    class = "dock_layouts_names_missing"
+  views <- board_views(brd)
+  expect_length(views, 2L)
+  expect_true(all(nzchar(names(views))))
+  expect_identical(view_members(views[[1L]]), "block_panel-a")
+})
+
+test_that("active_view get/set on a dock_board", {
+
+  brd <- new_dock_board(
+    blocks = c(a = new_dataset_block(), b = new_head_block()),
+    views = list(First = "a", Second = "b")
   )
 
+  expect_identical(active_name(brd), "First")
+
+  active_view(brd) <- vid(brd, "Second")
+  expect_identical(active_name(brd), "Second")
+  expect_identical(active_view(board_views(brd)), vid(brd, "Second"))
+
   expect_error(
-    dock_layouts(A = list("x"), A = list("y")),
-    class = "dock_layouts_names_duplicated"
+    {
+      active_view(brd) <- "Nope"
+    },
+    class = "dock_view_not_found"
   )
 })
 
-test_that("view_ids extracts IDs from layout spec", {
+test_that("active_view returns NULL when the active view is gone", {
+
+  brd <- new_dock_board(
+    blocks = c(a = new_dataset_block(), b = new_head_block()),
+    views = list(First = "a", Second = "b")
+  )
+
+  views <- board_views(brd)
+
+  # First is the (defaulted) active view; dropping it directly leaves the
+  # container's active id dangling, which reads back as "no active view".
+  views[[vid(views, "First")]] <- NULL
+
+  expect_null(active_view(views))
+})
+
+test_that("rejects invalid view ids at the new_dock_board boundary", {
+
+  # duplicate ids (list keys)
+  expect_error(
+    new_dock_board(
+      blocks = c(a = new_dataset_block(), b = new_head_block()),
+      views = list(A = "a", A = "b")
+    ),
+    class = "dock_views_ids_duplicated"
+  )
+
+  # an id (list key) with characters that aren't DOM / namespace safe
+  expect_error(
+    new_dock_board(
+      blocks = c(a = new_dataset_block()),
+      views = setNames(list("a"), "bad id")
+    ),
+    class = "dock_view_id_invalid"
+  )
+})
+
+test_that("coerce_dock_views rejects an unsupported entry type", {
+
+  expect_error(
+    new_dock_board(
+      blocks = c(a = new_dataset_block()),
+      views = list(A = 1L)
+    ),
+    class = "dock_views_element_invalid"
+  )
+})
+
+test_that("a keyless view gets a minted id", {
+
+  brd <- new_dock_board(
+    blocks = c(a = new_dataset_block(), b = new_head_block()),
+    views = list(pinned = "a", "b")
+  )
+
+  ids <- names(board_views(brd))
+  expect_true("pinned" %in% ids)
+  expect_length(unique(ids), 2L)
+})
+
+test_that("ids with . and - separators (ids-package styles) are accepted", {
+
+  brd <- new_dock_board(
+    blocks = c(a = new_dataset_block(), b = new_head_block()),
+    views = list(
+      `verdant-aardvark` = "a",
+      `swift.otter` = "b"
+    )
+  )
+
+  views <- board_views(brd)
+  expect_setequal(names(views), c("verdant-aardvark", "swift.otter"))
+  expect_setequal(
+    unname(view_names(views)),
+    c("Verdant aardvark", "Swift otter")
+  )
+})
+
+test_that("multi-view boards produce typed slots", {
+
+  brd <- new_dock_board(
+    blocks = c(a = new_dataset_block(), b = new_head_block()),
+    views = list(
+      Tab1 = dock_view(c("a", "b")),
+      Tab2 = dock_view("a")
+    ),
+    grids = list(Tab1 = dock_grid("a", "b"), Tab2 = dock_grid("a"))
+  )
+
+  expect_s3_class(board_views(brd), "dock_views")
+  expect_s3_class(board_grids(brd), "dock_grids")
+  expect_identical(unname(view_names(board_views(brd))), c("Tab1", "Tab2"))
+  expect_identical(active_name(board_views(brd)), "Tab1")
+
+  expect_true(is_dock_grid(board_grids(brd)[["Tab1"]]))
+  expect_true(is_dock_grid(board_grids(brd)[["Tab2"]]))
+})
+
+test_that("the active view survives construction", {
+
+  brd <- new_dock_board(
+    blocks = c(a = new_dataset_block(), b = new_head_block()),
+    views = list(First = "a", Second = c("a", "b")),
+    active = "Second"
+  )
+
+  views <- board_views(brd)
+  expect_identical(active_name(views), "Second")
   expect_identical(
-    sort(view_ids(list("a", list("b", "c")))),
-    c("a", "b", "c")
+    view_members(views[["Second"]]),
+    c("block_panel-a", "block_panel-b")
   )
-
-  expect_null(view_ids(list()))
 })
 
-test_that("as_dock_layouts coerces named list", {
-  raw <- list(A = list("x"), B = list("y"))
-  ly <- as_dock_layouts(raw)
+test_that("default board has a single auto-generated, active view", {
 
-  expect_s3_class(ly, "dock_layouts")
-  expect_named(ly, c("A", "B"))
-})
-
-test_that("as_dock_layouts identity on dock_layouts", {
-  ly <- dock_layouts(A = list("x"))
-  expect_identical(as_dock_layouts(ly), ly)
-})
-
-test_that("multi-view requires dock_layouts() (no auto-promotion)", {
-  brd <- new_dock_board(
-    blocks = c(a = new_dataset_block(), b = new_head_block()),
-    layout = dock_layouts(
-      Tab1 = list("a", "b"),
-      Tab2 = list("a")
-    )
-  )
-
-  views <- board_views(brd)
-  expect_s3_class(views, "dock_layouts")
-  expect_named(views, c("Tab1", "Tab2"))
-  expect_identical(active_view(views), "Tab1")
-
-  # Each view should be resolved to dock_layout
-  expect_true(is_dock_layout(views[["Tab1"]]))
-  expect_true(is_dock_layout(views[["Tab2"]]))
-})
-
-test_that("dock_layouts() accepted by new_dock_board", {
-  brd <- new_dock_board(
-    blocks = c(a = new_dataset_block()),
-    layout = dock_layouts(V1 = list("a"))
-  )
-
-  expect_s3_class(board_views(brd), "dock_layouts")
-  expect_true(is_dock_layout(board_views(brd)[["V1"]]))
-})
-
-test_that("active attribute survives layout resolution", {
-  brd <- new_dock_board(
-    blocks = c(a = new_dataset_block(), b = new_head_block()),
-    layout = dock_layouts(
-      First = list("a"),
-      Second = dock_view("a", "b", active = TRUE)
-    )
-  )
-
-  views <- board_views(brd)
-  expect_identical(active_view(views), "Second")
-  expect_true(is_dock_layout(views[["Second"]]))
-})
-
-test_that("default board has a single auto-named Page view", {
   brd <- new_dock_board(c(a = new_dataset_block()))
   views <- board_views(brd)
-  expect_s3_class(views, "dock_layouts")
-  expect_named(views, "Page")
-  expect_identical(active_view(views), "Page")
-  # Default Page is auto-populated from blocks + extensions
-  expect_true(is_dock_layout(views[["Page"]]))
+
+  expect_s3_class(views, "dock_views")
+  expect_length(views, 1L)
+  expect_identical(active_view(views), names(views))
 })
 
-test_that("raw grid layout is wrapped in a single-page dock_layouts", {
-  brd <- new_dock_board(
-    c(a = new_dataset_block()),
-    layout = list("a")
-  )
-  views <- board_views(brd)
-  expect_s3_class(views, "dock_layouts")
-  expect_named(views, "Page")
-  expect_identical(active_view(views), "Page")
-})
+test_that("active_view_grid returns the active view's placement grid", {
 
-test_that("dock_layout getter returns active view layout", {
   brd <- new_dock_board(
     blocks = c(a = new_dataset_block(), b = new_head_block()),
-    layout = dock_layouts(
-      First = list("a"),
-      Second = list("a", "b")
+    views = list(First = "a", Second = c("a", "b"))
+  )
+
+  grid <- active_view_grid(brd)
+  expect_true(is_dock_grid(grid))
+  expect_length(layout_panel_ids(grid), 1L)
+})
+
+test_that("validate_dock_views rejects an active id that isn't present", {
+
+  views <- board_views(
+    new_dock_board(
+      blocks = c(a = new_dataset_block(), b = new_head_block()),
+      views = list(A = "a", B = "b")
     )
   )
 
-  ly <- dock_layout(brd)
-  expect_true(is_dock_layout(ly))
-  # Active view is "First" which has 1 panel (block a)
-  expect_length(ly$panels, 1L)
+  attr(views, "active") <- "ghost"
+
+  expect_error(
+    validate_dock_views(views),
+    class = "dock_view_not_found"
+  )
 })
 
-test_that("as_dock_layouts.dock_layout wraps in single Page", {
-  ly <- create_dock_layout(c(a = new_dataset_block()))
-  views <- as_dock_layouts(ly)
-  expect_s3_class(views, "dock_layouts")
-  expect_named(views, "Page")
-  expect_identical(active_view(views), "Page")
-  expect_true(is_dock_layout(views[["Page"]]))
+test_that("view_name<- rewrites only the display name, not the id", {
+
+  brd <- new_dock_board(
+    blocks = c(a = new_dataset_block()),
+    views = list(Original = "a")
+  )
+
+  views <- board_views(brd)
+  id <- vid(views, "Original")
+
+  view_name(views[[id]]) <- "Renamed"
+
+  expect_identical(names(views), id)
+  expect_identical(view_name(views[[id]]), "Renamed")
+})
+
+test_that("the list key is the view id, the name lives on the view", {
+
+  brd <- new_dock_board(
+    blocks = c(a = new_dataset_block(), b = new_head_block()),
+    views = list(
+      view_one = dock_view("a", name = "Analysis"),
+      view_two = dock_view("b", name = "Overview")
+    )
+  )
+
+  views <- board_views(brd)
+  expect_identical(names(views), c("view_one", "view_two"))
+  expect_identical(unname(view_names(views)), c("Analysis", "Overview"))
+})
+
+test_that("an unnamed view derives its display label from the id", {
+
+  brd <- new_dock_board(
+    blocks = c(a = new_dataset_block()),
+    views = list(my_view = "a")
+  )
+
+  views <- board_views(brd)
+  expect_null(view_name(views[["my_view"]]))
+  expect_identical(unname(view_names(views)), "My view")
+})
+
+test_that("view ids survive serialization", {
+
+  brd <- new_dock_board(
+    blocks = c(a = new_dataset_block(), b = new_head_block()),
+    views = list(
+      view_one = dock_view("a", name = "Analysis"),
+      view_two = dock_view("b", name = "Overview")
+    )
+  )
+
+  des <- board_views(blockr_deser(blockr_ser(brd)))
+  expect_identical(names(des), c("view_one", "view_two"))
+  expect_identical(unname(view_names(des)), c("Analysis", "Overview"))
+})
+
+test_that("str_value.dock_views renders one line per view, marking active", {
+
+  brd <- new_dock_board(
+    blocks = c(d = new_dataset_block(), h = new_head_block()),
+    views = list(
+      v1 = dock_view(c("d", "h")),
+      v2 = dock_view("d")
+    ),
+    active = "v2"
+  )
+
+  views <- board_views(brd)
+
+  expect_identical(
+    str_value(views),
+    paste(
+      "<dock_views[2]>",
+      "  v1: <dock_view> d, h",
+      "  v2: <dock_view> d (active)",
+      sep = "\n"
+    )
+  )
+
+  expect_output(
+    str(views),
+    "v2: <dock_view> d (active)",
+    fixed = TRUE
+  )
 })

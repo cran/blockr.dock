@@ -5,13 +5,25 @@
 #' that allows for manipulating the board state. A set of dock extensions
 #' can be combined into a `dock_extensions` object.
 #'
-#' @param server A function returning [shiny::moduleServer()]
+#' @param server A function returning [shiny::moduleServer()]. Beyond
+#' `id`, it is called with the board handles `board`, `update`,
+#' `view_data` and `actions`, plus `extensions` -- an environment
+#' exposing every extension's server result keyed by ID (each carrying
+#' its `state`), so one extension can read another's state via
+#' `extensions[[id]]`. `view_data` is a reactive holding the live
+#' all-views layout (the committed board is `board`); it is `NULL`
+#' until every view has reported its layout once, so `req()` it.
 #' @param ui A function with a single argument (`ns`) returning a `shiny.tag`
 #' @param name Name for extension
 #' @param class Extension subclass
+#' @param description Optional free-text description of the extension, surfaced
+#' as consumer-neutral metadata (e.g. to the AI assistant)
 #' @param ctor Constructor function name
 #' @param pkg Package to look up `ctor`
 #' @param options Board options supplied by an extension
+#' @param external_ctrl Set up external control (experimental). `FALSE`
+#' (the default) opts out; `TRUE` exposes every constructor input as
+#' externally controllable; a character vector names a subset of them.
 #' @param ... Further attributes
 #'
 #' @examples
@@ -28,13 +40,18 @@
 #' the input object invisibly and throw errors as side-effects. Several getter
 #' functions return extension attributes, including `extension_ui()` (a
 #' function), `extension_server()` (a function), `extension_id()` (a string),
-#' `extension_name()` (a string) and `extension_ctor()` (an object that
-#' inherits from `blockr_ctor`).
+#' `extension_name()` (a string), `extension_description()` (a string or
+#' `NULL`) and `extension_ctor()` (an object that inherits from `blockr_ctor`).
 #'
 #' @rdname extension
 #' @export
-new_dock_extension <- function(server, ui, name, class, ctor = sys.parent(),
-                               pkg = NULL, options = new_board_options(), ...) {
+new_dock_extension <- function(server, ui, name, class,
+                               description = NULL, ctor = sys.parent(),
+                               pkg = NULL, options = new_board_options(),
+                               external_ctrl = FALSE, ...) {
+
+  stopifnot(is_bool(external_ctrl) || is.character(external_ctrl))
+
   validate_extension(
     structure(
       list(
@@ -44,7 +61,9 @@ new_dock_extension <- function(server, ui, name, class, ctor = sys.parent(),
         ...
       ),
       name = name,
+      description = description,
       ctor = resolve_ctor(ctor, pkg),
+      external_ctrl = external_ctrl,
       class = c(class, "dock_extension")
     )
   )
@@ -99,6 +118,15 @@ validate_extension.dock_extension <- function(x, ...) {
     )
   }
 
+  desc <- extension_description(x)
+
+  if (!is.null(desc) && !is_string(desc)) {
+    blockr_abort(
+      "Expecting extension description to be a string or `NULL`.",
+      class = "dock_extension_description_invalid"
+    )
+  }
+
   ui <- extension_ui(x)
 
   if (!is.function(ui)) {
@@ -123,9 +151,10 @@ validate_extension.dock_extension <- function(x, ...) {
 }
 
 #' @param id Namespace ID
+#' @param key Container-assigned extension id (list key)
 #' @rdname extension
 #' @export
-extension_ui <- function(x, id, ...) {
+extension_ui <- function(x, key, id, ...) {
 
   stopifnot(is_dock_extension(x))
 
@@ -136,14 +165,14 @@ extension_ui <- function(x, id, ...) {
   }
 
   div(
-    id = NS(id, as_ext_handle_id(x)),
-    fun(NS(id, extension_id(x)), ...)
+    id = NS(id, as_ext_handle_id(key)),
+    fun(NS(id, paste0("ext_", key)), ...)
   )
 }
 
 #' @rdname extension
 #' @export
-extension_server <- function(x, ...) {
+extension_server <- function(x, key, ...) {
 
   stopifnot(is_dock_extension(x))
 
@@ -155,43 +184,65 @@ extension_server <- function(x, ...) {
 
   validate_ext_srv_result(
     coal(
-      do.call(fun, c(list(id = extension_id(x)), ...)),
+      do.call(fun, c(list(id = paste0("ext_", key)), ...)),
       list(state = list())
-    )
+    ),
+    x
   )
 }
 
-validate_ext_srv_result <- function(x) {
+validate_ext_srv_result <- function(res, x) {
 
-  if (!is.list(x)) {
+  if (!is.list(res)) {
     blockr_abort(
       "Expecting an extension server to return a list.",
       class = "extension_server_return_invalid"
     )
   }
 
-  if (!"state" %in% names(x)) {
+  if (!"state" %in% names(res)) {
     blockr_abort(
       "Expecting an extension server to return a component `state`.",
       class = "extension_server_return_missing_state"
     )
   }
 
-  if (!is.list(x[["state"]])) {
+  if (!is.list(res[["state"]])) {
     blockr_abort(
       "Expecting an extension server to return list-valued `state`.",
       class = "extension_server_return_state_invalid"
     )
   }
 
-  if (length(x[["state"]]) && is.null(names(x[["state"]]))) {
+  if (length(res[["state"]]) && is.null(names(res[["state"]]))) {
     blockr_abort(
       "Expecting an extension server to return named `state`.",
       class = "extension_server_return_state_invalid"
     )
   }
 
-  x
+  vars <- external_ctrl_vars(x)
+
+  miss <- setdiff(vars, names(res[["state"]]))
+
+  if (length(miss)) {
+    blockr_abort(
+      "Externally controllable variable{?s} {miss} absent from extension ",
+      "`state`.",
+      class = "extension_ctrl_var_absent"
+    )
+  }
+
+  not_rv <- !lgl_ply(res[["state"]][vars], inherits, "reactiveVal")
+
+  if (any(not_rv)) {
+    blockr_abort(
+      "Externally controllable extension state must be `reactiveVal`.",
+      class = "extension_ctrl_var_not_rv"
+    )
+  }
+
+  res
 }
 
 #' @rdname extension
@@ -199,6 +250,15 @@ validate_ext_srv_result <- function(x) {
 extension_id <- function(x) {
   stopifnot(is_dock_extension(x))
   class(x)[1L]
+}
+
+# The type-derived default key: the container names an unnamed extension by its
+# class with the `_extension` suffix stripped (`dag_extension` -> `dag`). An
+# explicit list name in `new_dock_board(extensions = )` overrides it. This is
+# the addressing identity mirror of a block's list key -- owned by the
+# container, not the object.
+extension_key <- function(x) {
+  sub("_extension$", "", extension_id(x))
 }
 
 #' @rdname extension
@@ -210,9 +270,35 @@ extension_name <- function(x) {
 
 #' @rdname extension
 #' @export
+extension_description <- function(x) {
+  stopifnot(is_dock_extension(x))
+  attr(x, "description")
+}
+
+#' @rdname extension
+#' @export
 extension_ctor <- function(x) {
   stopifnot(is_dock_extension(x))
   attr(x, "ctor")
+}
+
+ext_ctor_inputs <- function(x) {
+  setdiff(names(formals(extension_ctor(x))), "...")
+}
+
+#' @export
+external_ctrl_vars.dock_extension <- function(x) {
+
+  res <- attr(x, "external_ctrl")
+
+  if (isTRUE(res)) {
+    ext_ctor_inputs(x)
+  } else if (isFALSE(res) || is.null(res)) {
+    character()
+  } else {
+    stopifnot(is.character(res), all(res %in% ext_ctor_inputs(x)))
+    res
+  }
 }
 
 #' @export
@@ -220,12 +306,46 @@ board_options.dock_extension <- function(x, ...) {
   x[["options"]]
 }
 
+#' @export
+str_value.dock_extension <- function(x, ...) {
+
+  out <- paste0("<", class(x)[1L], ">")
+
+  args <- ext_ctor_inputs(x)
+
+  if (length(args)) {
+    ctrl <- external_ctrl_vars(x)
+    args <- ifelse(args %in% ctrl, paste0(args, "*"), args)
+    out <- paste0(out, " ", paste0(args, collapse = ", "))
+  }
+
+  out
+}
+
+#' @importFrom utils str
+#' @export
+str.dock_extension <- function(object, ...) {
+  cat(" ", str_value(object), "\n", sep = "")
+  invisible(object)
+}
+
 #' @rdname extension
 #' @export
 new_dock_extensions <- function(x = list()) {
   validate_extensions(
-    structure(x, class = "dock_extensions")
+    structure(stamp_extension_keys(x), class = "dock_extensions")
   )
+}
+
+stamp_extension_keys <- function(x) {
+
+  if (!length(x)) {
+    return(x)
+  }
+
+  keys <- names(x) %||% rep("", length(x))
+
+  set_names(x, ifelse(nzchar(keys), keys, chr_ply(x, extension_key)))
 }
 
 #' @rdname extension
@@ -246,9 +366,15 @@ validate_extensions <- function(x) {
     )
   }
 
-  if (anyDuplicated(names(x)) > 0L) {
+  dups <- unique(names(x)[duplicated(names(x))])
+
+  if (length(dups)) {
     blockr_abort(
-      "Expecting extensions to have unique IDs.",
+      paste0(
+        "Extension ids must be unique; duplicated: ",
+        paste(dups, collapse = ", "),
+        ". Name the extensions in the `extensions` list to disambiguate."
+      ),
       class = "dock_extensions_names_invalid"
     )
   }
@@ -285,14 +411,33 @@ as_dock_extensions.list <- function(x, ...) {
 }
 
 #' @export
-names.dock_extensions <- function(x) {
-  chr_ply(x, extension_id)
+`[.dock_extensions` <- function(x, i, ...) {
+  new_dock_extensions(NextMethod())
 }
 
 #' @export
 as.list.dock_extensions <- function(x, ...) {
-  res <- unclass(x)
-  set_names(res, chr_ply(res, extension_id))
+  set_names(unclass(x), names(x))
+}
+
+#' @export
+str_value.dock_extensions <- function(x, ...) {
+
+  items <- if (length(x)) {
+    paste0("  ", names(x), ": ", chr_ply(x, str_value))
+  }
+
+  paste(
+    c(paste0("<dock_extensions[", length(x), "]>"), items),
+    collapse = "\n"
+  )
+}
+
+#' @importFrom utils str
+#' @export
+str.dock_extensions <- function(object, ...) {
+  cat(str_value(object), "\n", sep = "")
+  invisible(object)
 }
 
 #' @rdname extension

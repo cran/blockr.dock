@@ -7,6 +7,8 @@
 #'
 #' @param board Reactive board state (list with `$board`).
 #' @param update Reactive update signal from blockr.core.
+#' @param visible Reactive write-channel from blockr.core, fed the set of
+#'   on-screen block ids so core can gate off-screen blocks.
 #' @param ... Extension server arguments.
 #' @param session Shiny session.
 #'
@@ -14,10 +16,12 @@
 #'   results.
 #'
 #' @noRd
-board_server_callback <- function(board, update, ..., session = get_session()) {
+board_server_callback <- function(board, update, visible, ...,
+                                  session = get_session()) {
   initial_board <- isolate(board$board)
 
-  exts <- as.list(dock_extensions(initial_board))
+  c_exts <- dock_extensions(initial_board)
+  exts <- as.list(c_exts)
 
   actions <- unlst(
     c(
@@ -28,214 +32,294 @@ board_server_callback <- function(board, update, ..., session = get_session()) {
 
   triggers <- action_triggers(actions)
 
-  views <- board_views(initial_board)
+  # Per-session dock state, closure-private. `docks` is the live manage_dock()
+  # registry of built dock modules, keyed by view id. `client_views` is the nav
+  # model: the nav-rendered set of views plus their display names, and
+  # live_view_data()'s name source. It is distinct from `docks` only during the
+  # init flush (board_ui seeds the nav statically); reconcile_views() is its
+  # sole mutator. `client_active` mirrors which view the browser shows as
+  # active. Per-view panel membership lives on each dock proxy (`live_panels`),
+  # kept authoritative by the add/remove touchpoints; it drives `n_panels` / the
+  # empty-dock prompt and the membership fold without waiting on the lagging
+  # browser echo. `docks` is a `reactiveValues`, so live_view_data() depends on
+  # each view's entry and re-evaluates when reconcile creates it, whatever the
+  # init flush order.
+  docks <- reactiveValues()
+  active_dock <- reactiveValues()
+  client_active <- reactiveVal(NULL)
+  client_views <- reactiveVal(seed_view_state(board_views(initial_board)))
 
-  dock_mgr <- new_dock_manager()
-  vs <- init_view_docks(
-    views,
-    board,
-    update,
-    triggers,
-    session,
-    dock_mgr
+  switch_view_observer(session, update, client_active)
+  add_view_observer(client_views, session, board, update)
+  remove_view_observer(client_views, session, update)
+  rename_view_observer(client_views, session, update)
+
+  # Reconcile the live dock session against the committed board (create /
+  # destroy / restore / rename / switch views), keeping apply_board_update a
+  # pure reducer. No ignoreInit: initial render is the empty-`docks` case.
+  observeEvent(
+    board$board,
+    reconcile_views(
+      board, update, docks, active_dock, client_active, client_views,
+      session
+    )
   )
 
-  switch_view_observer(vs, session, dock_mgr)
-  add_view_observer(vs, session, dock_mgr, board, update, triggers)
-  remove_view_observer(vs, session, dock_mgr)
-  rename_view_observer(vs, session, dock_mgr)
+  # Gate off-screen blocks from the first flush, before the client reports its
+  # layout (else core's all-visible default evaluates every block at startup).
+  visible(visible_block_ids(active_view_grid(initial_board)))
 
-  # Extensions receive active_dock — a reactiveValues that always mirrors
-  # whichever view is currently active (swapped by update_active_dock).
-  dock <- dock_mgr$active_dock
-  view_data <- live_view_data(vs, dock_mgr)
+  report_visible_observer(visible, client_active, docks)
 
-  ext_res <- lapply(
-    exts,
-    extension_server,
-    list(board = board, update = update, dock = dock, actions = triggers),
-    list(...)
+  # `view_data` is the live all-views layout, split into a `dock_views` +
+  # `dock_grids` pair. It is NULL until every view has reported its layout once
+  # (the all-or-nothing in live_view_data), so consumers req() it. A view's
+  # live arrangement is read on demand here; it no longer folds back into the
+  # board's slots.
+  view_data <- live_view_data(client_views, docks, client_active)
+
+  # Each extension can read the others' server results through the
+  # `extensions` environment: one active binding per id, each resolving to
+  # the live result (carrying its `state`). `ext_res` is filled right after
+  # this lapply, so a binding resolves on first read -- always post-init
+  # (e.g. on a tool call). Lets one extension (such as the assistant) read
+  # another's controllable state via `extensions[[id]]`.
+  peers <- new.env(parent = emptyenv())
+
+  bind_peer <- function(id) {
+    makeActiveBinding(id, function() ext_res[[id]], peers)
+  }
+
+  for (ext_id in names(exts)) {
+    bind_peer(ext_id)
+  }
+
+  # Two bundles of live handles, kept in step. Extension servers are called
+  # (below) with `board` + `update` (read / mutate the board), `view_data` +
+  # `actions` (the live products) and the `extensions` peer env. The callback
+  # RETURNS `dock`, `view_data`, `actions` and the extensions' results to core,
+  # which spreads them into every plugin's args. `view_data` + `actions` are in
+  # both -- they are consumed on each side (serialization and the edit-block
+  # plugin read the returned pair). The gaps are deliberate: `dock`
+  # (active_dock) is returned for core's block insert / remove plugin but
+  # withheld from extensions, which read layout via `view_data`; `board` /
+  # `update` are core's own inputs, not echoed back; the peer env stays
+  # internal (core gets the resolved `ext_res`).
+  #
+  # The extension results ride under a single `extensions` key rather than as
+  # bare per-extension entries. Bare, they enter core's arg-matching namespace:
+  # a container-owned key (`edit`, `dag`, ...) would partial-match a formal
+  # (`edit_block`, or a consumer's `dag_extension`) and either hijack the block
+  # server or silently mis-deliver. Bundled, a consumer that wants an
+  # extension's result names it explicitly -- `extensions[[extension_ids(
+  # board$board, <class>)]]` -- keyed by id, resolved from the class it knows.
+  # `register_actions()` hands actions the same bundle for the same reason.
+  ext_res <- set_names(
+    map(
+      extension_server,
+      exts,
+      names(exts),
+      MoreArgs = list(
+        list(
+          board = board,
+          update = update,
+          view_data = view_data,
+          actions = triggers,
+          extensions = peers
+        ),
+        list(...)
+      )
+    ),
+    names(exts)
+  )
+
+  # Externally controllable extension state is applied here, in the closure
+  # that owns ext_res, rather than from the (now pure) apply hook. The update
+  # payload carries the mod directly; the reactiveVal writes are idempotent.
+  observeEvent(
+    update()$extensions$mod,
+    apply_extensions_mod(update()$extensions$mod, ext_res)
   )
 
   register_actions(actions, triggers, board, update, ext_res)
 
-  c(
-    list(dock = dock, actions = triggers, view_data = view_data),
-    ext_res
+  # Returned to core, spread into every plugin's args (see the two-bundle note
+  # above): `dock` for block placement, `view_data` for serialization, `actions`
+  # for the edit-block plugin, and the extensions' resolved results.
+  list(
+    dock = active_dock,
+    actions = triggers,
+    view_data = view_data,
+    extensions = ext_res
   )
 }
 
-#' Create a dock manager.
-#'
-#' Plain environment bundling all view dock infrastructure so it can
-#' be passed as a single parameter to helper functions.
-#'
-#' @return An environment with:
-#' \describe{
-#'   \item{`docks`}{Environment mapping view names to dock module results
-#'     (each a list with `layout`, `proxy`, `dock_id`, etc.).}
-#'   \item{`active_dock`}{A `reactiveValues` that mirrors the dock module
-#'     result of the currently active view. Extensions hold a stable
-#'     reference to this; its contents are swapped by `update_active_dock()`
-#'     when the user switches views.}
-#'   \item{`next_id`}{Closure returning a unique dock module ID on each call.}
-#' }
-#'
-#' @noRd
-new_dock_manager <- function() {
-  mgr <- new.env(parent = emptyenv())
-  mgr$docks <- new.env(parent = emptyenv())
-  mgr$active_dock <- reactiveValues()
-  used_ids <- character()
-  mgr$next_id <- function() {
-    did <- paste0("dock_", rand_names(used_ids))
-    used_ids <<- c(used_ids, did)
-    did
-  }
-  mgr
+# The initial `client_views`: one bare (empty) view per view id, carrying the
+# display name. Gives live_view_data and the nav the view set before any
+# dockview has reported its live layout; the dock modules themselves are
+# created by the reconcile pass (its empty-`docks` case). Which view is active
+# is tracked solely by `client_active`, not here.
+seed_view_state <- function(views) {
+  reconstruct_dock_views(lapply(views, bare_view))
 }
 
-#' Initialise dock modules for each view.
-#'
-#' For every view in `views`, inserts a dock view output container
-#' into the DOM and starts a `manage_dock()` module. View layouts are
-#' read from `views` once for seeding; afterwards, layouts live
-#' exclusively in `dock_mgr$docks` (no duplication in `vs$state`).
-#'
-#' @param views A `dock_layouts` object (from the initial board).
-#' @param board,update,triggers Reactive board state, update signal, and
-#'   action triggers — forwarded to `manage_dock()`.
-#' @param session Shiny session.
-#' @param dock_mgr Dock manager created by `new_dock_manager()`.
-#'
-#' @return A `reactiveValues` with a single slot `$state` — a
-#'   `dock_layouts` object tracking view names and which is active.
-#'   Layouts are empty; the authoritative layout data lives in
-#'   `dock_mgr$docks[[view_name]]$layout()`.
-#'
-#' @noRd
-init_view_docks <- function(views, board, update, triggers, session, dock_mgr) {
-  ns <- session$ns
-  active_v <- active_view(views)
-  current_active <- reactiveVal(active_v)
-
-  for (view_name in names(views)) {
-    v_ly <- views[[view_name]]
-    v_did <- dock_mgr$next_id()
-    dock_output_id <- ns(NS(v_did, dock_id()))
-
-    insertUI(
-      selector = paste0("#", ns("view_container")),
-      where = "beforeEnd",
-      ui = div(
-        id = ns(paste0("view_wrap_", v_did)),
-        class = paste(
-          "blockr-view-dock",
-          if (identical(view_name, active_v)) "blockr-view-dock-active"
-        ),
-        dockViewR::dock_view_output(
-          dock_output_id,
-          width = "100%",
-          height = "100%"
-        ),
-        uiOutput(NS(ns(v_did), "empty_prompt"))
-      ),
-      immediate = TRUE,
-      session = session
-    )
-
-    local_name <- view_name
-    dock_res <- manage_dock(
-      v_did,
-      board,
-      update,
-      triggers,
-      layout = v_ly,
-      is_active = reactive(identical(current_active(), local_name))
-    )
-    dock_res$dock_id <- v_did
-    dock_mgr$docks[[view_name]] <- dock_res
-  }
-
-  update_active_dock(dock_mgr$active_dock, dock_mgr$docks[[active_v]])
-  dock_mgr$current_active <- current_active
-
-  bare <- dock_layouts(
-    set_names(
-      lapply(names(views), function(x) list()),
-      names(views)
-    )
-  )
-  active_view(bare) <- active_v
-  reactiveValues(state = bare)
+# An empty view standing in for a view in `client_views`: carries the view's
+# display name so live_view_data / the nav keep the id -> name mapping without
+# its membership or geometry.
+bare_view <- function(x) {
+  new_dock_view(character(), view_name(x))
 }
 
 #' Observe view tab switches.
 #'
-#' When the user selects a different tab via `input$view_nav`, hides block/ext
-#' UI for the old view, shows it for the new one, updates `vs$state`,
-#' and swaps `dock_mgr$active_dock` to point at the new view's dock.
+#' A tab click (`input$view_nav` carries the target view id) requests an
+#' active-view change through the update lifecycle; the reconcile pass does
+#' the DOM switch. Guarded so a no-op (e.g. the nav echoing a programmatic
+#' `value` set back) does not re-enter the lifecycle.
 #'
-#' @param vs Reactive view state (from `init_view_docks()`).
 #' @param session Shiny session.
-#' @param dock_mgr Dock manager.
+#' @param update Board update signal.
+#' @param client_active Reactive holding the client-shown active view id.
 #'
 #' @noRd
-switch_view_observer <- function(vs, session, dock_mgr) {
-  input <- session$input
-
+switch_view_observer <- function(session, update, client_active) {
   observeEvent(
-    input$view_nav,
+    session$input$view_nav,
     {
-      new_v <- input$view_nav
-      state <- vs$state
-      old_v <- active_view(state)
+      target <- session$input$view_nav
 
-      session$sendCustomMessage(
-        "switch-view",
-        list(
-          id = session$ns(
-            paste0("view_wrap_", dock_mgr$docks[[new_v]]$dock_id)
-          )
-        )
-      )
-
-      if (!identical(old_v, new_v)) {
-        hide_view_ui(old_v, dock_mgr$docks)
-        show_view_ui(new_v, dock_mgr$docks)
-
-        active_view(state) <- new_v
-        vs$state <- state
-        update_active_dock(dock_mgr$active_dock, dock_mgr$docks[[new_v]])
-        dock_mgr$current_active(new_v)
+      if (!identical(target, isolate(client_active()))) {
+        update(list(views = list(active = target)))
       }
     },
     ignoreInit = TRUE
   )
 }
 
-#' Build a reactive `dock_layouts` with live layouts for serialization.
-#'
-#' Merges view names/active from `vs$state` (source of truth for
-#' membership) with live layouts from `dock_mgr$docks` (source of truth
-#' for panel arrangement). Called by `serialize_board.dock_board()`.
-#'
-#' @param vs Reactive view state.
-#' @param dock_mgr Dock manager.
-#'
-#' @return A [shiny::reactive()] returning a `dock_layouts` object.
-#'
-#' @noRd
-live_view_data <- function(vs, dock_mgr) {
-  reactive({
-    state <- vs$state
-    v_list <- lapply(names(state), function(view_name) {
-      as_dock_layout(dock_mgr$docks[[view_name]]$layout())
-    })
-    res <- dock_layouts(set_names(v_list, names(state)))
-    active_view(res) <- active_view(state)
-    res
+report_visible_observer <- function(visible, client_active, docks) {
+
+  live_layout <- reactive({
+    active <- req(client_active())
+    req(docks[[active]])$layout()
   })
+
+  observeEvent(
+    live_layout(),
+    {
+      ids <- visible_block_ids(live_layout())
+
+      if (!setequal(ids, visible())) {
+        visible(ids)
+      }
+    }
+  )
+}
+
+# The grid mirror's observer, split from manage_dock for testability. It reacts
+# to the view's settled `_state` echo and commits the client layout verbatim in
+# canonical form, only when it differs (beyond the sash-size tolerance) from
+# what is stored -- so a sash drag or tab switch is at most one board commit, a
+# re-echo after quiescence none, and the echo of the mirror's own restore
+# converges without churn (it matches what was pushed). It does not restrict to
+# membership: a panel absent from the view is an inert ghost, pruned at the
+# compose / restore boundary, never by this writer.
+observe_grid_echo <- function(id, dock, board, commit_grid) {
+
+  # Bridge (#301): a server-side stand-in for the gesture-settled `_state`
+  # emission dockViewR does not yet ship. Current dockViewR streams per-frame
+  # states through a sash drag, so without this the mirror would commit per
+  # frame -- an interactive regression versus main's cadence. Unlike the
+  # pre-rework debounce (which raced a second writer and diffed specs), this
+  # mirror is the sole writer, commits verbatim canonical values, and diffs
+  # nothing: the only cost is 250 ms of bounded staleness on a slot whose
+  # readers are all boundaries. Remove once the settled `_state` chain lands.
+  settled <- debounce(reactive(dock$layout()), 250)
+
+  observeEvent(
+    settled(),
+    {
+      views <- board_views(board$board)
+
+      if (!id %in% names(views)) {
+        return()
+      }
+
+      state <- settled()
+
+      if (is.null(state)) {
+        return()
+      }
+
+      grid <- as_dock_grid(as_dock_layout(state))
+      stored <- board_grids(board$board)[[id]]
+
+      # Same geometry within the sash-position noise floor -> nothing to commit,
+      # so window-resize jitter is absorbed while a real drag still writes.
+      if (isTRUE(all.equal(stored, grid, tolerance = grid_size_tol()))) {
+        return()
+      }
+
+      commit_grid(grid)
+    },
+    ignoreInit = TRUE
+  )
+}
+
+# Returns NULL while any view is still pending — its dock not yet created by
+# reconcile, or its dockview layout not yet reported — so downstream observers
+# `req()` past the initial flush. Reading `docks[[v_id]]` (a reactiveValues)
+# takes a dependency on each view's entry, so this re-evaluates when reconcile
+# creates the dock — whatever the init flush order — rather than stranding on
+# the empty-`docks` early return. The active view comes from `client_active`,
+# not `client_views`. The live all-views layout is returned split into a
+# `dock_views` (membership + names + active) and a `dock_grids` (geometry) --
+# the same shape the board stores.
+live_view_data <- function(client_views, docks, client_active) {
+  reactive({
+
+    state <- client_views()
+
+    grids <- lapply(names(state), live_view_grid, docks = docks)
+
+    if (any(lgl_ply(grids, is.null))) {
+      return(NULL)
+    }
+
+    grids <- set_names(grids, names(state))
+
+    views <- reconstruct_dock_views(
+      set_names(map(live_view_membership, grids, state), names(state))
+    )
+
+    ca <- client_active()
+
+    if (!is.null(ca)) {
+      active_view(views) <- ca
+    }
+
+    list(views = views, grids = new_dock_grids(grids))
+  })
+}
+
+live_view_grid <- function(v_id, docks) {
+
+  dk <- docks[[v_id]]
+
+  if (is.null(dk)) {
+    return(NULL)
+  }
+
+  ly <- dk$layout()
+
+  if (is.null(ly)) {
+    return(NULL)
+  }
+
+  as_dock_grid(as_dock_layout(ly))
+}
+
+live_view_membership <- function(grid, view) {
+  new_dock_view(layout_panel_ids(grid), view_name(view))
 }
 
 #' Hide all block and extension UI for a view.
@@ -243,21 +327,21 @@ live_view_data <- function(vs, dock_mgr) {
 #' Moves block/extension cards off-screen (back to offcanvas) so they are
 #' not visible while the view is inactive.
 #'
-#' @param view_name View name (string).
-#' @param docks Environment of dock module results (`dock_mgr$docks`).
+#' @param view_id View id (string).
+#' @param docks `reactiveValues` of dock module results, keyed by view id.
 #'
 #' @noRd
-hide_view_ui <- function(view_name, docks) {
-  if (!exists(view_name, envir = docks, inherits = FALSE)) {
+hide_view_ui <- function(view_id, docks) {
+  if (is.null(view_id) || !(view_id %in% names(docks))) {
     return()
   }
-  proxy <- docks[[view_name]]$proxy
-  bns <- proxy_board_ns(proxy)
-  for (bid in as_obj_id(block_panel_ids(proxy))) {
-    hide_block_ui(bid, proxy$session, board_ns = bns)
+  dock <- docks[[view_id]]
+  bns <- dock_board_ns(dock)
+  for (bid in as_obj_id(block_panel_ids(dock$proxy))) {
+    hide_block_ui(bid, dock$proxy$session, board_ns = bns)
   }
-  for (eid in as_obj_id(ext_panel_ids(proxy))) {
-    hide_ext_ui(eid, proxy$session, board_ns = bns)
+  for (eid in as_obj_id(ext_panel_ids(dock$proxy))) {
+    hide_ext_ui(eid, dock$proxy$session, board_ns = bns)
   }
 }
 
@@ -266,22 +350,169 @@ hide_view_ui <- function(view_name, docks) {
 #' Restores block/extension cards into the viewport when a view
 #' becomes active.
 #'
-#' @param view_name View name (string).
-#' @param docks Environment of dock module results (`dock_mgr$docks`).
+#' @param view_id View id (string).
+#' @param docks `reactiveValues` of dock module results, keyed by view id.
 #'
 #' @noRd
-show_view_ui <- function(view_name, docks) {
-  if (!exists(view_name, envir = docks, inherits = FALSE)) {
+show_view_ui <- function(view_id, docks) {
+  if (is.null(view_id) || !(view_id %in% names(docks))) {
     return()
   }
-  proxy <- docks[[view_name]]$proxy
-  bns <- proxy_board_ns(proxy)
-  for (bid in as_obj_id(block_panel_ids(proxy))) {
-    show_block_ui(bid, proxy$session, board_ns = bns)
+  dock <- docks[[view_id]]
+  bns <- dock_board_ns(dock)
+  for (bid in as_obj_id(block_panel_ids(dock$proxy))) {
+    show_block_ui(bid, dock$proxy$session, board_ns = bns)
   }
-  for (eid in as_obj_id(ext_panel_ids(proxy))) {
-    show_ext_ui(eid, proxy$session, board_ns = bns)
+  for (eid in as_obj_id(ext_panel_ids(dock$proxy))) {
+    show_ext_ui(eid, dock$proxy$session, board_ns = bns)
   }
+}
+
+# Insert a view's dock container, start its manage_dock module, and register
+# the result in `docks` under the view id. `active` stamps the active CSS
+# class at insert so the initially-shown view needs no switch round-trip.
+create_view <- function(v_id, layout, board, update, session, docks,
+                        blocks = NULL, extensions = NULL, active = FALSE) {
+
+  ns <- session$ns
+
+  insertUI(
+    selector = paste0("#", ns("view_container")),
+    where = "beforeEnd",
+    ui = div(
+      id = ns(as_view_handle_id(v_id)),
+      class = paste(
+        "blockr-view-dock",
+        if (isTRUE(active)) "blockr-view-dock-active"
+      ),
+      dockViewR::dock_view_output(
+        ns(NS(v_id, dock_id())),
+        width = "100%",
+        height = "100%"
+      ),
+      uiOutput(NS(ns(v_id), "empty_prompt"))
+    ),
+    immediate = TRUE,
+    session = session
+  )
+
+  docks[[v_id]] <- manage_dock(
+    v_id, board, update,
+    layout = layout,
+    blocks = blocks,
+    extensions = extensions
+  )
+
+  invisible()
+}
+
+# Destroy a view's dock module, deregister it from `docks`, and remove its DOM
+# container. Parks the view's block / ext UI in the offcanvas first so a block
+# surviving in another view keeps its single-instance board-level UI.
+remove_view <- function(v_id, session, docks) {
+
+  if (!(v_id %in% names(docks))) {
+    return(invisible())
+  }
+
+  hide_view_ui(v_id, docks)
+  destroy_module(v_id, session = session)
+  removeUI(
+    selector = paste0("#", session$ns(as_view_handle_id(v_id))),
+    immediate = TRUE,
+    session = session
+  )
+  trim_rv(docks, v_id)
+
+  invisible()
+}
+
+# Make the live dock session match the committed board's view set:
+# instantiate added views, tear down removed ones, relabel renamed ones, and
+# switch to the active view. The board owns which views exist, their names and
+# the active one; a view's per-view arrangement is client-owned, read live via
+# view_data() and never folded back into the board, so reconcile never
+# pushes a layout to its live dock. Takes the reactive board handle (not a
+# snapshot) so the live list reaches manage_dock, whose interaction observers
+# read board$board after the fact (#194); the committed board is snapshotted
+# once here for this pass's reads. Driven by board$board
+# so apply_board_update.dock_board stays a pure reducer and dock state never
+# crosses the package boundary. Idempotent — a board already matching the live
+# view set produces no surgery — so it composes with the membership fold
+# (DOM -> board) without ping-ponging.
+reconcile_views <- function(board, update, docks, active_dock,
+                            client_active, client_views, session) {
+
+  brd <- board$board
+
+  views <- board_views(brd)
+  grids <- board_grids(brd)
+  want <- names(views)
+  labels <- view_names(views)
+  server_active <- active_view(views)
+  state <- isolate(client_views())
+  have <- names(docks)
+  shown <- names(state)
+
+  for (v in setdiff(want, have)) {
+
+    create_view(
+      v,
+      view_grid(views[[v]], if (is.null(grids)) NULL else grids[[v]]),
+      board,
+      update,
+      session,
+      docks,
+      blocks = board_blocks(brd),
+      extensions = dock_extensions(brd),
+      active = identical(v, server_active)
+    )
+
+    state[[v]] <- bare_view(views[[v]])
+  }
+
+  # Add a nav item only for views the nav doesn't already show. `board_ui`
+  # renders every seeded view statically, so this set is empty on init;
+  # gating on `docks` (also empty on init) instead re-adds each as a
+  # blank-labelled duplicate (#189). Label from the container `view_names()`,
+  # which resolves whether the name sits on the layout or is derived from id.
+  for (v in setdiff(want, shown)) {
+    session$sendInputMessage(
+      "view_nav",
+      list(add = list(id = v, name = labels[[v]]))
+    )
+  }
+
+  for (v in setdiff(have, want)) {
+
+    remove_view(v, session, docks)
+    session$sendInputMessage("view_nav", list(remove = v))
+    state[[v]] <- NULL
+  }
+
+  for (v in intersect(want, have)) {
+
+    new_nm <- view_name(views[[v]])
+
+    if (!identical(new_nm, view_name(state[[v]]))) {
+      view_name(state[[v]]) <- new_nm
+      session$sendInputMessage(
+        "view_nav",
+        list(rename = list(id = v, to = new_nm))
+      )
+    }
+  }
+
+  client_views(state)
+
+  if (!is.null(server_active) &&
+        !identical(server_active, isolate(client_active()))) {
+    switch_active_view(
+      server_active, docks, active_dock, client_active, session
+    )
+  }
+
+  invisible()
 }
 
 #' Run a single dockViewR instance as a Shiny module.
@@ -292,34 +523,84 @@ show_view_ui <- function(view_name, docks) {
 #'
 #' @param id Module ID.
 #' @param board,update Reactive board state and update signal.
-#' @param actions Action triggers.
-#' @param layout Optional initial `dock_layout`; defaults to the board's
-#'   `dock_layout()`.
-#' @param is_active A [shiny::reactive()] returning `TRUE` when this dock
-#'   is the currently active view. Controls whether the empty-dock prompt
-#'   is shown. Defaults to always-active (single-dock boards).
+#' @param layout Optional initial placement `dock_grid`; defaults to the
+#'   board's active view grid.
 #'
-#' @return A list with `layout` (reactive), `proxy`, `prev_active_group`,
-#'   `n_panels`, and `active_group_trail`.
+#' @return The view's `dock` handle: a list holding the dockViewR `proxy`
+#'   alongside `board_ns`, `live_panels`, `layout` (reactive), `n_panels`,
+#'   `prev_active_group`, and `active_group_trail`.
 #'
 #' @noRd
 manage_dock <- function(
   id,
   board,
   update,
-  actions,
   layout = NULL,
-  is_active = reactive(TRUE)
+  blocks = NULL,
+  extensions = NULL
 ) {
-  # Resolve layout: use provided layout or fall back to board's dock_layout
-  init_layout <- layout %||% isolate(dock_layout(board$board))
+  init_board <- isolate(board$board)
+  init_layout <- coal(layout, active_view_grid(init_board))
+  init_blocks <- coal(blocks, board_blocks(init_board))
+  init_exts <- coal(extensions, dock_extensions(init_board))
 
   # Block/ext cards live at the board (parent) namespace level
   board_ns <- get_session()$ns
 
   moduleServer(id, function(input, output, session) {
-    dock <- set_dock_view_output(session = session)
-    dock$board_ns <- board_ns
+
+    # `dock` is our handle for this view's live dock: it *contains* the
+    # dockViewR proxy alongside the server-side state the dock helpers need --
+    # the board-level namespace, the authoritative panel-membership set, and the
+    # module's reactive outputs. The proxy itself is never mutated. n_panels
+    # derives from the membership set, so the empty-dock prompt no longer waits
+    # on the browser's `n-panels` echo.
+    proxy <- set_dock_view_output(session = session)
+    live_panels <- reactiveVal(as.character(layout_panel_ids(init_layout)))
+    prev_active_group <- reactiveVal()
+    active_group_trail <- reactiveVal()
+    n_panels <- reactive(length(live_panels()))
+
+    dock <- list(
+      proxy = proxy,
+      board_ns = board_ns,
+      live_panels = live_panels,
+      layout = reactive(dockViewR::get_dock(proxy)),
+      n_panels = n_panels,
+      prev_active_group = prev_active_group,
+      active_group_trail = active_group_trail
+    )
+
+    # Apply server-initiated panel ops to this view's live dock -- the sole
+    # mutator of the dock. Every membership change (the add-panel modal, a
+    # closed tab, an extension op) reaches the board via `update()` and lands
+    # here. Keyed on the applied `views$mod` for the view (the `set_panel_title`
+    # precedent), never on a board diff — `move` / `select` write nothing to the
+    # board, so a state-diff observer never sees them. Each op is idempotent
+    # against the live panel set, so a re-augmented payload settles without
+    # ping-pong.
+    observeEvent(
+      update()$views$mod[[id]],
+      apply_panel_ops(
+        update()$views$mod[[id]],
+        dock,
+        board$board,
+        rm_blocks = update()$blocks$rm %||% character(),
+        active = identical(active_view(board$board), id)
+      ),
+      ignoreInit = TRUE
+    )
+
+    # The settled-echo grid mirror: the sole writer of this view's stored
+    # geometry. `commit_grid` is the write capability, held only by the
+    # observer below. dockViewR emits one settled `_state` per gesture (a
+    # gesture's layout mutations coalesce onto a microtask), so a re-echo after
+    # quiescence canonicalises identically and writes nothing.
+    commit_grid <- function(grid) {
+      update(list(views = list(grid = set_names(list(grid), id))))
+    }
+
+    observe_grid_echo(id, dock, board, commit_grid)
 
     if (get_log_level() >= debug_log_level) {
       observeEvent(
@@ -335,13 +616,14 @@ manage_dock <- function(
     observeEvent(
       req(input[[dock_input("initialized")]]),
       {
-        restore_dock(init_layout, dock)
+        restore_layout(init_layout, dock$proxy,
+                       blocks = init_blocks, extensions = init_exts)
 
-        for (pid in as_dock_panel_id(init_layout)) {
+        for (pid in as_dock_panel_id(as_dock_grid(init_layout))) {
           if (is_block_panel_id(pid)) {
-            show_block_panel(pid, add_panel = FALSE, proxy = dock)
+            show_block_panel(pid, add_panel = FALSE, dock = dock)
           } else if (is_ext_panel_id(pid)) {
-            show_ext_panel(pid, add_panel = FALSE, proxy = dock)
+            show_ext_panel(pid, add_panel = FALSE, dock = dock)
           } else {
             blockr_abort(
               "Unknown panel type {class(pid)}.",
@@ -353,35 +635,13 @@ manage_dock <- function(
       once = TRUE
     )
 
-    n_panels <- reactiveVal(
-      length(determine_active_views(init_layout))
-    )
-
-    observeEvent(
-      req(input[[dock_input("n-panels")]]),
-      n_panels(input[[dock_input("n-panels")]])
-    )
-
+    # A closed tab (dockview's remove plugin is `manual`, so it waits for the
+    # server) emits an `rm` panel-op; the apply observer above removes it.
+    # Membership is authoritative from the update, so no later reconcile can
+    # restore a view still listing the closed panel (#217).
     observeEvent(
       input[[dock_input("panel-to-remove")]],
-      {
-        pid <- as_dock_panel_id(
-          input[[dock_input("panel-to-remove")]]
-        )
-
-        if (is_block_panel_id(pid)) {
-          hide_block_panel(pid, rm_panel = TRUE, proxy = dock)
-          n_panels(n_panels() - 1L)
-        } else if (is_ext_panel_id(pid)) {
-          hide_ext_panel(pid, rm_panel = TRUE, proxy = dock)
-          n_panels(n_panels() - 1L)
-        } else {
-          blockr_abort(
-            "Unknown panel type {class(pid)}.",
-            class = "dock_panel_invalid"
-          )
-        }
-      }
+      update(remove_panel_delta(id, input[[dock_input("panel-to-remove")]]))
     )
 
     observeEvent(
@@ -400,6 +660,10 @@ manage_dock <- function(
       suggest_panels_to_add(dock, board, panels = list(), session = session)
     )
 
+    # The add-panel modal emits an `add` panel-op; the apply observer places the
+    # panels. The `+` was clicked on a group, so anchor the add `within` a
+    # member of that group (`near`); an empty dock has no group and falls back
+    # to the view's default spot.
     observeEvent(
       input$confirm_add,
       {
@@ -407,46 +671,15 @@ manage_dock <- function(
 
         ref_group <- input[[dock_input("panel-to-add")]]
 
-        pos <- if (!is.null(ref_group)) {
-          list(referenceGroup = ref_group, direction = "within")
-        } else {
-          # Empty dock — no reference group, let DockView place freely
-          TRUE
+        near <- if (not_null(ref_group)) {
+          group_front_panel(dock, ref_group)
         }
 
-        for (pid in input$add_dock_panel) {
-          if (grepl("^blk-", pid)) {
-            show_block_panel(
-              board_blocks(board$board)[sub("^blk-", "", pid)],
-              add_panel = pos,
-              proxy = dock
-            )
-
-            n_panels(n_panels() + 1L)
-          } else if (grepl("^ext-", pid)) {
-            exts <- as.list(dock_extensions(board$board))
-
-            show_ext_panel(
-              exts[[sub("^ext-", "", pid)]],
-              add_panel = pos,
-              proxy = dock
-            )
-
-            n_panels(n_panels() + 1L)
-          } else {
-            blockr_abort(
-              "Unknown panel specification {pid}.",
-              class = "dock_panel_invalid"
-            )
-          }
-        }
+        update(add_panel_delta(id, input$add_dock_panel, near))
 
         removeModal()
       }
     )
-
-    prev_active_group <- reactiveVal()
-    active_group_trail <- reactiveVal()
 
     observeEvent(
       input[[dock_input("active-group")]],
@@ -467,20 +700,34 @@ manage_dock <- function(
         blks <- update()$blocks$mod
 
         for (blk_id in names(blks)) {
-          blk <- blks[[blk_id]]
-          new_name <- block_name(blk)
+
+          delta <- blks[[blk_id]]
+
+          if (!"block_name" %in% names(delta)) {
+            next
+          }
+
           blk_panel_id <- as_block_panel_id(blk_id)
 
-          old_title <- get_dock_panel(blk_panel_id, dock)$title
+          # This observer fires for every view; skip the docks that do not hold
+          # this block. live_panels() is the authoritative server-side
+          # membership set -- pushing a title to a panel absent from this dock
+          # reaches dockView with an unknown id and throws client-side.
+          if (!as.character(blk_panel_id) %in% live_panels()) {
+            next
+          }
 
-          if (new_name == old_title) {
+          new_name <- delta[["block_name"]]
+          old_title <- get_dock_panel(blk_panel_id, dock$proxy)$title
+
+          if (identical(new_name, old_title)) {
             next
           }
 
           log_debug("setting panel title {blk_panel_id} to '{new_name}'")
 
           dockViewR::set_panel_title(
-            dock,
+            dock$proxy,
             blk_panel_id,
             new_name
           )
@@ -488,40 +735,35 @@ manage_dock <- function(
       }
     )
 
-    list(
-      layout = reactive(dockViewR::get_dock(dock)),
-      proxy = dock,
-      prev_active_group = prev_active_group,
-      n_panels = n_panels,
-      active_group_trail = active_group_trail
-    )
+    dock
   })
 }
 
 #' Observe view addition requests.
 #'
-#' Shows a modal to name the new view and pick blocks/extensions,
-#' then inserts a new dock module, updates `vs$state`, and switches to it.
+#' Shows a modal to name the new view and pick blocks/extensions, then emits
+#' an `add` + `active` views delta; the reconcile pass instantiates the dock
+#' and switches to it.
 #'
-#' @param vs Reactive view state.
+#' @param client_views Reactive record of the client-shown views.
 #' @param session Shiny session.
-#' @param dock_mgr Dock manager.
-#' @param board,update,triggers Reactive board state, update signal, and
-#'   action triggers — forwarded to `manage_dock()`.
+#' @param board Reactive board state.
+#' @param update Board update signal.
 #'
 #' @noRd
-add_view_observer <- function(vs, session, dock_mgr, board, update, triggers) {
+add_view_observer <- function(client_views, session, board, update) {
   input <- session$input
   output <- session$output
   ns <- session$ns
 
   # Show modal for view creation
   observeEvent(input$view_nav_add, {
-    req(view_can_crud(vs$state))
+    req(views_can_crud(client_views()))
 
-    state <- vs$state
+    state <- client_views()
+    existing <- view_names(state)
     n <- length(state) + 1L
-    while (paste("Page", n) %in% names(state)) n <- n + 1L
+    while (paste("Page", n) %in% existing) n <- n + 1L
     default_name <- paste("Page", n)
 
     brd <- board$board
@@ -590,73 +832,51 @@ add_view_observer <- function(vs, session, dock_mgr, board, update, triggers) {
   # Name validation feedback
   output$view_name_validation <- renderUI({
     req(input$view_new_name)
-    msg <- validate_view_name(trimws(input$view_new_name), names(vs$state))
+    msg <- validate_view_name(
+      trimws(input$view_new_name),
+      view_names(client_views())
+    )
     if (!is.null(msg)) tags$div(class = "text-danger", msg)
   })
 
-  # Confirm view creation
+  # Confirm view creation. The new view is created through the update
+  # lifecycle: a stable id is minted in `augment_board_update.dock_board()`
+  # and `apply_views_add()` instantiates the dock — the same path a
+  # delta-driven add takes, so id assignment happens in exactly one place.
   observeEvent(input$confirm_view_add, {
-    state <- vs$state
+    state <- client_views()
     new_name <- trimws(input$view_new_name)
 
-    if (!is.null(validate_view_name(new_name, names(state)))) {
+    if (!is.null(validate_view_name(new_name, view_names(state)))) {
       return()
     }
 
     removeModal()
 
-    # Build layout from selected blocks and extensions
     brd <- board$board
     sel_blks <- intersect(
-      input$view_new_blocks %||% character(),
+      coal(input$view_new_blocks, character()),
       board_block_ids(brd)
     )
     sel_exts <- intersect(
-      input$view_new_exts %||% character(),
+      coal(input$view_new_exts, character()),
       dock_ext_ids(brd)
     )
-    v_ly <- create_dock_layout(
-      blocks = board_blocks(brd)[sel_blks],
-      extensions = as_dock_extensions(
-        as.list(dock_extensions(brd))[sel_exts]
-      )
+
+    members <- c(
+      as.character(as_ext_panel_id(sel_exts)),
+      as.character(as_block_panel_id(sel_blks))
     )
 
-    state[[new_name]] <- list()
-    vs$state <- state
-
-    # Insert dock output container into the DOM
-    v_id <- dock_mgr$next_id()
-    dock_output_id <- ns(NS(v_id, dock_id()))
-
-    insertUI(
-      selector = paste0("#", ns("view_container")),
-      where = "beforeEnd",
-      ui = div(
-        id = ns(paste0("view_wrap_", v_id)),
-        class = "blockr-view-dock",
-        dockViewR::dock_view_output(
-          dock_output_id,
-          width = "100%",
-          height = "100%"
-        ),
-        uiOutput(NS(ns(v_id), "empty_prompt"))
-      )
-    )
-
-    # Start the dock module for this view
-    dock_res <- manage_dock(v_id, board, update, triggers, layout = v_ly)
-    dock_res$dock_id <- v_id
-    dock_mgr$docks[[new_name]] <- dock_res
-
-    # Update the navigation dropdown and switch to new view
-    session$sendInputMessage("view_nav", list(add = new_name))
-
-    # Switch to the new view
-    session$sendCustomMessage(
-      "switch-view",
+    # Switch to the new view on creation. Its id is minted in augment, so
+    # we point `active` at its `add` key (the display name); the dock
+    # resolves that to the minted id in `normalize_views_delta()`.
+    update(
       list(
-        id = ns(paste0("view_wrap_", v_id))
+        views = list(
+          add = set_names(list(dock_view(members)), new_name),
+          active = new_name
+        )
       )
     )
   })
@@ -664,30 +884,37 @@ add_view_observer <- function(vs, session, dock_mgr, board, update, triggers) {
 
 #' Observe view removal requests.
 #'
-#' Shows a confirmation modal, then destroys the dock module, removes
-#' the DOM container, updates `vs$state`, and switches to another view
-#' if the removed one was active.
+#' Shows a confirmation modal, then emits an `rm` views delta; the reconcile
+#' pass destroys the dock module, removes the DOM container, and switches to
+#' another view if the removed one was active.
 #'
-#' @param vs Reactive view state.
+#' @param client_views Reactive record of the client-shown views.
 #' @param session Shiny session.
-#' @param dock_mgr Dock manager.
+#' @param update Board update signal.
 #'
 #' @noRd
-remove_view_observer <- function(vs, session, dock_mgr) {
+remove_view_observer <- function(client_views, session, update) {
   input <- session$input
   ns <- session$ns
 
-  # Show confirmation modal
+  # Show confirmation modal. `input$view_nav_remove` carries the view id;
+  # the modal shows the display name.
   observeEvent(input$view_nav_remove, {
-    req(view_can_crud(vs$state))
+    req(views_can_crud(client_views()))
 
-    rm_name <- input$view_nav_remove
-    state <- vs$state
+    rm_id <- input$view_nav_remove
+    state <- client_views()
+
+    if (!rm_id %in% names(state)) {
+      return()
+    }
 
     if (length(state) <= 1L) {
       notify("Cannot remove the last view.")
       return()
     }
+
+    rm_name <- coal(view_name(state[[rm_id]]), rm_id, fail_all = FALSE)
 
     showModal(
       modalDialog(
@@ -716,109 +943,51 @@ remove_view_observer <- function(vs, session, dock_mgr) {
     )
   })
 
-  # Perform removal after confirmation
+  # Removal flows through the update lifecycle: `apply_views_rm()` tears
+  # down the dock module, drops the view from the board and the live
+  # state, and re-syncs the nav switcher.
   observeEvent(input$confirm_view_remove, {
     removeModal()
 
-    rm_name <- input$view_nav_remove
-    state <- vs$state
-    was_active <- identical(active_view(state), rm_name)
+    rm_id <- input$view_nav_remove
+    state <- client_views()
 
-    # Hide block/ext UI from the removed view (move back to offcanvas)
-    if (exists(rm_name, envir = dock_mgr$docks, inherits = FALSE)) {
-      rm_dock <- dock_mgr$docks[[rm_name]]
-
-      if (was_active) {
-        hide_view_ui(rm_name, dock_mgr$docks)
-      }
-
-      # Destroy module observers/inputs/outputs and remove DOM wrapper
-      destroy_module(rm_dock$dock_id, session = session)
-      removeUI(
-        selector = paste0("#", ns(paste0("view_wrap_", rm_dock$dock_id))),
-        immediate = TRUE,
-        session = session
-      )
-      rm(list = rm_name, envir = dock_mgr$docks)
+    if (!rm_id %in% names(state) || length(state) <= 1L) {
+      return()
     }
 
-    state[[rm_name]] <- NULL
-
-    if (was_active) {
-      active_view(state) <- names(state)[1L]
-    }
-
-    vs$state <- state
-
-    active_name <- active_view(state)
-
-    # switch-view must fire before show_view_ui so the target
-    # dock has blockr-view-dock-active; otherwise move-element silently
-    # drops DOM moves into inactive docks.
-    session$sendCustomMessage(
-      "switch-view",
-      list(
-        id = ns(paste0("view_wrap_", dock_mgr$docks[[active_name]]$dock_id))
-      )
-    )
-
-    # Show block/ext UI in the target view
-    if (was_active) {
-      show_view_ui(active_name, dock_mgr$docks)
-      update_active_dock(dock_mgr$active_dock, dock_mgr$docks[[active_name]])
-    }
-
-    # sendInputMessage auto-namespaces, so pass un-namespaced ID
-    session$sendInputMessage(
-      "view_nav",
-      list(
-        remove = rm_name,
-        value = active_name
-      )
-    )
+    update(list(views = list(rm = rm_id)))
   })
 }
 
 #' Observe view rename requests.
 #'
-#' Updates the view name in both `vs$state` and `dock_mgr$docks`.
-#' The internal `dock_id` is unchanged so DOM lookups remain valid.
+#' Rename is a pure name-attribute write: `input$view_nav_rename` carries the
+#' stable view id and the new name. It travels through the update lifecycle as
+#' a `rename` delta; the reconcile pass writes the new name into `client_views`
+#' and the nav. The id — and hence the dock module, DOM element and registry
+#' key — is untouched.
 #'
-#' @param vs Reactive view state.
+#' @param client_views Reactive record of the client-shown views.
 #' @param session Shiny session.
-#' @param dock_mgr Dock manager.
+#' @param update Board update signal.
 #'
 #' @noRd
-rename_view_observer <- function(vs, session, dock_mgr) {
+rename_view_observer <- function(client_views, session, update) {
   input <- session$input
 
   observeEvent(input$view_nav_rename, {
-    req(view_can_crud(vs$state))
+    req(views_can_crud(client_views()))
 
     rename <- input$view_nav_rename
-    state <- vs$state
 
-    nms <- names(state)
-    idx <- match(rename$from, nms)
-    if (is.na(idx)) {
+    if (!rename$id %in% names(client_views())) {
       return()
     }
 
-    nms[idx] <- rename$to
-    names(state) <- nms
-
-    if (identical(active_view(state), rename$from)) {
-      active_view(state) <- rename$to
-    }
-
-    vs$state <- state
-
-    # Update docks key; dock_id inside the entry stays unchanged so
-    # DOM wrapper lookups still target the original element.
-    if (exists(rename$from, envir = dock_mgr$docks, inherits = FALSE)) {
-      dock_mgr$docks[[rename$to]] <- dock_mgr$docks[[rename$from]]
-      rm(list = rename$from, envir = dock_mgr$docks)
-    }
+    update(
+      list(views = list(rename = set_names(list(rename$to), rename$id)))
+    )
   })
 }
 
@@ -845,7 +1014,7 @@ suggest_panels_to_add <- function(
   ns <- session$ns
 
   if (is.null(panels)) {
-    panels <- dock_panel_ids(dock)
+    panels <- dock_panel_ids(dock$proxy)
   }
 
   stopifnot(is.list(panels), all(lgl_ply(panels, is_dock_panel_id)))
@@ -861,8 +1030,8 @@ suggest_panels_to_add <- function(
   )
 
   options_data <- c(
-    build_block_options(board$board, blk_opts, prefix = "blk-"),
-    build_ext_options(board$board, ext_opts, prefix = "ext-")
+    build_block_options(board$board, blk_opts, value_fun = as_block_panel_id),
+    build_ext_options(board$board, ext_opts, value_fun = as_ext_panel_id)
   )
 
   if (length(options_data)) {
@@ -949,12 +1118,15 @@ build_one_option <- function(value, label, id, package, icon, color) {
 #'
 #' @param board Board object.
 #' @param blk_ids Character vector of block IDs to include.
-#' @param prefix String prepended to each value (e.g. `"blk-"`).
+#' @param value_fun Coercion applied to each ID to form the option value;
+#'   defaults to `identity` (bare IDs, for a block-only selectize). The
+#'   panel picker passes `as_block_panel_id` so a single mixed selectize
+#'   can be disambiguated on read-back.
 #'
 #' @return A list of option lists suitable for `selectizeInput`.
 #'
 #' @noRd
-build_block_options <- function(board, blk_ids, prefix = "") {
+build_block_options <- function(board, blk_ids, value_fun = identity) {
   if (!length(blk_ids)) {
     return(list())
   }
@@ -965,7 +1137,7 @@ build_block_options <- function(board, blk_ids, prefix = "") {
   lapply(seq_along(blk_ids), function(i) {
     id <- blk_ids[i]
     build_one_option(
-      value = paste0(prefix, id),
+      value = as.character(value_fun(id)),
       label = block_name(blks[[id]]),
       id = id,
       package = meta$package[i],
@@ -979,12 +1151,15 @@ build_block_options <- function(board, blk_ids, prefix = "") {
 #'
 #' @param board Board object.
 #' @param ext_ids Character vector of extension IDs to include.
-#' @param prefix String prepended to each value (e.g. `"ext-"`).
+#' @param value_fun Coercion applied to each ID to form the option value;
+#'   defaults to `identity` (bare IDs, for an extension-only selectize). The
+#'   panel picker passes `as_ext_panel_id` so a single mixed selectize
+#'   can be disambiguated on read-back.
 #'
 #' @return A list of option lists suitable for `selectizeInput`.
 #'
 #' @noRd
-build_ext_options <- function(board, ext_ids, prefix = "") {
+build_ext_options <- function(board, ext_ids, value_fun = identity) {
   if (!length(ext_ids)) {
     return(list())
   }
@@ -997,7 +1172,7 @@ build_ext_options <- function(board, ext_ids, prefix = "") {
     ext_pkg <- ctor_pkg(extension_ctor(ext))
 
     build_one_option(
-      value = paste0(prefix, ext_id),
+      value = as.character(value_fun(ext_id)),
       label = ext_name,
       id = ext_id,
       package = coal(ext_pkg, "local"),
@@ -1009,6 +1184,10 @@ build_ext_options <- function(board, ext_ids, prefix = "") {
 
 #' Validate a view name.
 #'
+#' With identity carried by a stable id, the name is a free-form display
+#' label: the only remaining rules are display concerns — non-empty and
+#' (to keep tabs unambiguous) not a duplicate of another view's name.
+#'
 #' @param name Trimmed view name string.
 #' @param existing Character vector of existing view names.
 #'
@@ -1018,8 +1197,6 @@ build_ext_options <- function(board, ext_ids, prefix = "") {
 validate_view_name <- function(name, existing) {
   if (nchar(name) == 0L) {
     "Name cannot be empty."
-  } else if (!grepl("^[a-zA-Z0-9 _-]+$", name)) {
-    "Only letters, numbers, spaces, hyphens and underscores are allowed."
   } else if (name %in% existing) {
     "A view with this name already exists."
   } else {
